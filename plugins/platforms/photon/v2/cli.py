@@ -150,6 +150,8 @@ def _connect_project(args: argparse.Namespace, account: Callable[[], str]) -> tu
     record = photon_auth.load_project_record()
     name = args.project_name or photon_auth.DEFAULT_PROJECT_NAME
     organization_id = record.get("organization_id")
+    if args.project_name and args.project_name != record.get("name"):
+        project_id = None  # a named project wins over the one an earlier run recorded
     if not (project_id and photon_auth.project_exists(token, project_id)):
         organization_id = _pick_organization(token, organization_id)
         project_id = photon_auth.find_project_by_name(token, organization_id, name)
@@ -282,6 +284,10 @@ def setup(args: argparse.Namespace, *, switching: bool = False) -> int:
         except (ValueError, *step_errors) as e:
             reason = "invalid phone number" if isinstance(e, ValueError) else "line assignment failed"
             print(f"      {reason}: {e}", file=sys.stderr)
+            if photon_auth.problem_code(e) == "SHARED_LINE_HANDLE_LIMIT_REACHED":
+                print("      Your number already has a line in other Photon projects, and Photon has no unused one left "
+                      "for it.\n      Run this again with --project-name and one of those projects, or with another "
+                      f"--phone. Your projects: {photon_auth.DASHBOARD_URL}", file=sys.stderr)
             if new_key_id:
                 _revoke_key(account, project_id, new_key_id)
             return 1

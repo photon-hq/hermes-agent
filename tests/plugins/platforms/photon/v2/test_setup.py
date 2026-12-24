@@ -116,6 +116,29 @@ def test_a_failed_setup_leaves_the_old_key_working(photon_api, non_interactive, 
     assert [r.url.path.rsplit("/", 1)[1] for r in photon_api.requests if r.method == "DELETE"] == ["pho_key_new"]
 
 
+def test_a_number_out_of_shared_lines_can_use_a_project_that_has_it(photon_api, non_interactive, capsys) -> None:
+    """The first run records the project it created; ``--project-name`` still picks the other one."""
+    other = "pho_prj_00000000000000000000000002"
+    _signed_in()
+    org_projects = _new_project_routes(photon_api)
+    _line_routes(photon_api, texted=False)
+    photon_api.on("GET", _ASSIGNMENTS, {"assignments": []})
+    photon_api.on("POST", _ASSIGNMENTS, photon_api.problem(409, "SHARED_LINE_HANDLE_LIMIT_REACHED", "no lines left"))
+    photon_api.on("DELETE", f"{_PROJECT}/api-keys/pho_key_new", photon_api.api_key("pho_key_new"))
+
+    assert cli.setup(_args()) == 1
+    assert "--project-name" in capsys.readouterr().err
+
+    photon_api.on("GET", org_projects, {"projects": [photon_api.project(other, "Side Project")]})
+    photon_api.on("POST", f"/v1/projects/{other}/api-keys", (201, photon_api.api_key(secret="pho_sk_other")))
+    photon_api.on("GET", f"/v1/projects/{other}/platforms/imessage", photon_api.shared_mode())
+    photon_api.on("GET", f"/v1/projects/{other}/platforms/imessage/assignments",
+                  {"assignments": [photon_api.assignment(PHONE, LINE, opted_in=True)]})
+
+    assert cli.setup(_args(project_name="Side Project")) == 0
+    assert photon_auth.load_runtime_credentials() == (other, "pho_sk_other")
+
+
 def test_first_setup_creates_a_project_key_and_line(photon_api, non_interactive, capsys) -> None:
     """No first text yet, so routing is not reported live."""
     _signed_in()
