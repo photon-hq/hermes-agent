@@ -1,1 +1,3 @@
 * @yanxue06
+# Same owner as the rule above. Upstream's tests/scripts/test_sign_pm_inputs.py requires this path to be listed.
+/pm/signed-artifacts.json @yanxue06
