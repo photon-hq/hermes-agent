@@ -1,4 +1,8 @@
-"""Photon 2.0 setup and status, behind ``hermes photon setup`` / ``hermes photon status``.
+"""``hermes photon ...`` for both Photon versions, and Photon 2.0's setup and status.
+
+A Spectrum profile keeps Spectrum's commands, each followed by the recommendation to move to 2.0;
+``hermes photon upgrade`` is that move, and only adds 2.0 credentials. Every other profile, a new
+user's included, sets up Photon 2.0.
 
 Setup reuses the project credentials already configured (``PHOTON_PROJECT_ID`` +
 ``PHOTON_API_KEY``, e.g. set by hand with no browser) and signs in with Photon's device login only
@@ -15,8 +19,68 @@ from typing import Callable, Optional
 from hermes_cli.colors import Colors, color
 from hermes_constants import display_hermes_home
 
+from .. import cli as spectrum_cli
 from ..cli import _autoconfigure_access, _prompt
 from . import auth as photon_auth
+from .version import UPGRADE_NOTICE, runs_spectrum
+
+
+def register_cli(parser: argparse.ArgumentParser) -> None:
+    """Spectrum's subcommands plus ``upgrade``. The Spectrum-only ones (``install-sidecar``, ``telemetry``)
+    stay on every profile: images bake the sidecar in before any credentials exist."""
+    spectrum_cli.register_cli(parser)
+    subcommands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    upgrade_parser = subcommands.add_parser(
+        "upgrade", help="Move this profile from Photon Spectrum to Photon 2.0 (Spectrum credentials are kept)")
+    for flag, text in (("--project-name", "Project name (default: 'Hermes Agent')"),
+                       ("--phone", "Your E.164 phone number (default: the one Spectrum uses)"),
+                       ("--first-name", None), ("--last-name", None), ("--email", None)):
+        upgrade_parser.add_argument(flag, default=None, help=text)
+    upgrade_parser.add_argument("--no-browser", action="store_true",
+                                help="Don't try to open a browser for device login; print the URL only")
+    parser.set_defaults(func=dispatch)
+
+
+def dispatch(args: argparse.Namespace) -> int:
+    command = getattr(args, "photon_command", None) or "status"
+    if command == "upgrade":
+        return upgrade(args)
+    if not runs_spectrum():
+        return {"setup": setup, "status": status}.get(command, spectrum_cli.dispatch)(args)
+    result = spectrum_cli.dispatch(args)
+    _recommend_upgrade()
+    return result
+
+
+def gateway_setup() -> None:
+    """Photon in the ``hermes gateway setup`` wizard."""
+    if runs_spectrum():
+        spectrum_cli.gateway_setup()
+        _recommend_upgrade()
+        return
+    setup(argparse.Namespace(project_name=None, phone=None, first_name=None, last_name=None, email=None,
+                             no_browser=False))
+
+
+def _recommend_upgrade() -> None:
+    """On stderr, so scripts that read a command's output see it unchanged."""
+    print("\n" + color(UPGRADE_NOTICE, Colors.YELLOW), file=sys.stderr)
+
+
+def upgrade(args: argparse.Namespace) -> int:
+    """Move a Spectrum profile to Photon 2.0. Nothing of Spectrum's is touched, so removing the 2.0 key
+    moves it back."""
+    if not runs_spectrum():
+        if all(photon_auth.load_runtime_credentials()):
+            print("This install already runs on Photon 2.0.")
+            return 0
+        return setup(args)
+    print("Photon 2.0 in Hermes has no tapback reactions, polls or message effects yet, and chats start fresh on it.\n")
+    result = setup(args, switching=True)
+    if result == 0:
+        print("\nYour Spectrum credentials are untouched. To go back, remove PHOTON_API_KEY from "
+              f"{display_hermes_home()}/.env and restart the gateway.")
+    return result
 
 
 def _device_login(args: argparse.Namespace) -> str:
@@ -72,14 +136,14 @@ def _pick_organization(token: str, preferred: Optional[str]) -> str:
     return org["organization_id"]
 
 
-def _connect_project(args: argparse.Namespace, account: Callable[[], str]) -> tuple[str, str, bool]:
-    """[1/3] ``(project_id, api_key, minted)``. A configured key Photon still accepts is reused (a new
+def _connect_project(args: argparse.Namespace, account: Callable[[], str]) -> tuple[str, str, Optional[str]]:
+    """[1/3] ``(project_id, api_key, new_key_id)``. A configured key Photon still accepts is reused (a new
     one would break a running gateway until restart); otherwise the account finds or creates the
-    project and mints a key, replacing the previous Hermes key."""
+    project and mints a key, whose id is returned."""
     project_id, api_key = photon_auth.load_runtime_credentials()
     if project_id and api_key and not photon_auth.project_key_rejected(project_id, api_key):
         print(f"[1/3] Using the configured Photon project {project_id}")
-        return project_id, api_key, False
+        return project_id, api_key, None
     print("[1/3] Photon refused the configured API key — minting a new one" if project_id and api_key
           else "[1/3] Connecting a Photon project...")
     token = account()
@@ -95,15 +159,29 @@ def _connect_project(args: argparse.Namespace, account: Callable[[], str]) -> tu
             project_id = photon_auth.create_project(token, organization_id, name)
             print(f"  ✓ created project '{name}' ({project_id})")
     api_key_id, api_key = photon_auth.mint_project_key(token, project_id)
-    photon_auth.store_project_record(
-        project_id=project_id, organization_id=organization_id, api_key_id=api_key_id, name=name)
     previous_key_id = record.get("api_key_id") if record.get("project_id") == project_id else None
-    if previous_key_id and previous_key_id != api_key_id:
-        try:
-            photon_auth.revoke_project_key(token, project_id, previous_key_id)
-        except photon_auth.PhotonError as e:
-            print(f"      (could not revoke the previous Hermes API key: {e})", file=sys.stderr)
-    return project_id, api_key, True
+    photon_auth.store_project_record(  # keeps the previous key's id until the new key replaces it
+        project_id=project_id, organization_id=organization_id, api_key_id=previous_key_id, name=name)
+    return project_id, api_key, api_key_id
+
+
+def _save_new_key(account: Callable[[], str], project_id: str, api_key: str, api_key_id: str) -> None:
+    """Put the install on the new key, then retire the one it replaces."""
+    record = photon_auth.load_project_record()
+    photon_auth.save_runtime_credentials(project_id, api_key)
+    photon_auth.store_project_record(project_id=project_id, organization_id=record.get("organization_id"),
+                                     api_key_id=api_key_id, name=record.get("name"))
+    if record.get("api_key_id"):
+        _revoke_key(account, project_id, record["api_key_id"])
+    print(f"  ✓ API key saved (PHOTON_API_KEY in {display_hermes_home()}/.env)\n"
+          "  ⚠ If the gateway is running, restart it to pick up the new key:  hermes gateway restart")
+
+
+def _revoke_key(account: Callable[[], str], project_id: str, api_key_id: str) -> None:
+    try:
+        photon_auth.revoke_project_key(account(), project_id, api_key_id)
+    except (photon_auth.PhotonError, RuntimeError, OSError) as e:
+        print(f"      (could not revoke the unused Hermes API key {api_key_id}: {e})", file=sys.stderr)
 
 
 def _assign_line(args: argparse.Namespace, account: Callable[[], str], project_id: str,
@@ -181,7 +259,7 @@ def setup(args: argparse.Namespace, *, switching: bool = False) -> int:
     step_errors = (photon_auth.PhotonError, RuntimeError, OSError)
     account = _account_session(args)
     try:
-        project_id, api_key, minted = _connect_project(args, account)
+        project_id, api_key, new_key_id = _connect_project(args, account)
     except step_errors as e:
         print(f"project setup failed: {e}", file=sys.stderr)
         return 1
@@ -190,6 +268,8 @@ def setup(args: argparse.Namespace, *, switching: bool = False) -> int:
         "[2/3] Your iMessage phone number (E.164, e.g. +15551234567)"
         + (f" [{stored_phone}]" if stored_phone else "") + ": ", Colors.CYAN)) or stored_phone
     if switching and not phone:
+        if new_key_id:
+            _revoke_key(account, project_id, new_key_id)
         print("Photon 2.0 needs your phone number to give you a line; nothing was switched. Run it again with "
               "--phone +15551234567", file=sys.stderr)
         return 1
@@ -199,16 +279,18 @@ def setup(args: argparse.Namespace, *, switching: bool = False) -> int:
     else:
         try:  # name/email are optional and never prompted for (--first-name / --email)
             assignment = _assign_line(args, account, project_id, api_key, phone)
-        except ValueError as e:
-            print(f"      invalid phone number: {e}", file=sys.stderr)
+        except (ValueError, *step_errors) as e:
+            reason = "invalid phone number" if isinstance(e, ValueError) else "line assignment failed"
+            print(f"      {reason}: {e}", file=sys.stderr)
+            if new_key_id:
+                _revoke_key(account, project_id, new_key_id)
             return 1
-        except step_errors as e:
-            print(f"      line assignment failed: {e}", file=sys.stderr)
+    if new_key_id:
+        try:
+            _save_new_key(account, project_id, api_key, new_key_id)
+        except OSError as e:
+            print(f"      could not save the API key: {e}", file=sys.stderr)
             return 1
-    if minted:
-        photon_auth.save_runtime_credentials(project_id, api_key)
-        print(f"  ✓ API key saved (PHOTON_API_KEY in {display_hermes_home()}/.env)\n"
-              "  ⚠ If the gateway is running, restart it to pick up the new key:  hermes gateway restart")
     # [3/3] Enable the platform in config.yaml, or the channel silently stays offline.
     from hermes_cli.config import write_platform_config_field
     write_platform_config_field("photon", "enabled", True, raw=True)

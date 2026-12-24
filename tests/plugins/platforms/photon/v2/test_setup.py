@@ -95,6 +95,27 @@ def test_refused_key_is_replaced_and_the_old_one_revoked(photon_api, non_interac
     assert "pho_sk_new" not in out
 
 
+def test_a_failed_setup_leaves_the_old_key_working(photon_api, non_interactive, capsys) -> None:
+    """The refused key may still work for the gateway, so it is revoked only once a new one replaced it;
+    the new key, which nobody will use, is the one that goes."""
+    photon_auth.store_project_record(project_id=PROJECT_ID, api_key_id="pho_key_old")
+    photon_auth.save_runtime_credentials(PROJECT_ID, "pho_sk_old")
+    _signed_in()
+    photon_api.on("GET", _PROJECT, photon_api.problem(403, "FORBIDDEN"), photon_api.project())
+    photon_api.on("POST", f"{_PROJECT}/api-keys", (201, photon_api.api_key("pho_key_new", secret="pho_sk_new")))
+    photon_api.on("DELETE", f"{_PROJECT}/api-keys/pho_key_new", photon_api.api_key("pho_key_new"))
+    _line_routes(photon_api, texted=False)
+    photon_api.on("GET", _ASSIGNMENTS, {"assignments": []})
+    photon_api.on("POST", _ASSIGNMENTS, photon_api.problem(409, "SHARED_LINE_CAP_EXCEEDED", "no seat left"))
+
+    assert cli.setup(_args()) == 1
+
+    assert "no seat left" in capsys.readouterr().err
+    assert get_env_value("PHOTON_API_KEY") == "pho_sk_old"
+    assert photon_auth.load_project_record()["api_key_id"] == "pho_key_old"
+    assert [r.url.path.rsplit("/", 1)[1] for r in photon_api.requests if r.method == "DELETE"] == ["pho_key_new"]
+
+
 def test_first_setup_creates_a_project_key_and_line(photon_api, non_interactive, capsys) -> None:
     """No first text yet, so routing is not reported live."""
     _signed_in()
