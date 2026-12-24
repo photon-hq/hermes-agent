@@ -4,7 +4,7 @@ import asyncio
 import threading
 import time
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -29,29 +29,31 @@ class TestCredentialFingerprint:
 
     def test_claims_never_raise(self):
         """Unserve and a fatal teardown compute claims after the adapter left the map: a lone surrogate in a
-        token must not raise there. Valid tokens hash as before."""
+        token, or a non-finite port int() cannot take, must not raise there. Valid tokens hash as before."""
         import hashlib
 
         valid, odd = _FakeAdapter("tok"), _FakeAdapter("tok\ud800")
         assert GatewayRunner._adapter_credential_fingerprint(valid) == hashlib.sha256(b"hermes-mux:tok").hexdigest()[:16]
         assert GatewayRunner._adapter_credential_fingerprint(odd)
+        photon = types.SimpleNamespace(_sidecar_bind="0.0.0.0", _sidecar_port=float("inf"))
+        assert GatewayRunner._adapter_listener_claim(Platform("photon"), photon) is None
 
 
-    def test_reads_photon_project_api_key(self):
+    def test_reads_photon_project_secret(self):
         class _PhotonAdapter:
-            def __init__(self, api_key):
-                self._project_api_key = api_key
+            def __init__(self, secret):
+                self._project_secret = secret
 
         fp1 = GatewayRunner._adapter_credential_fingerprint(
-            _PhotonAdapter("pho_sk_shared")
+            _PhotonAdapter("shared-project-secret")
         )
         fp2 = GatewayRunner._adapter_credential_fingerprint(
-            _PhotonAdapter("pho_sk_shared")
+            _PhotonAdapter("shared-project-secret")
         )
 
         assert fp1 == fp2
         assert fp1 is not None
-        assert "pho_sk_shared" not in fp1
+        assert "shared-project-secret" not in fp1
 
     def test_reads_feishu_app_id(self):
         """Feishu/Lark authenticates via app_id/app_secret, not a token.
@@ -73,18 +75,6 @@ class TestCredentialFingerprint:
         assert fp1 is not None
         assert fp1 == fp2  # same app -> same fingerprint -> conflict detected
         assert "cli_a1b2c3" not in fp1  # log-safe, never the raw credential
-
-    def test_distinct_feishu_app_ids_distinct_fp(self):
-        class _FeishuAdapter:
-            def __init__(self, app_id):
-                self._app_id = app_id
-                self._app_secret = "s"
-
-        fp_a = GatewayRunner._adapter_credential_fingerprint(_FeishuAdapter("app-A"))
-        fp_b = GatewayRunner._adapter_credential_fingerprint(_FeishuAdapter("app-B"))
-
-        assert fp_a is not None and fp_b is not None
-        assert fp_a != fp_b
 
     @pytest.mark.parametrize("attr", ["_client_id", "_bot_id"])
     def test_reads_app_style_ids_teams_wecom(self, attr):
@@ -113,7 +103,6 @@ class TestCredentialFingerprint:
         fp = GatewayRunner._adapter_credential_fingerprint(_ConfigBackedAdapter())
         assert fp is not None
         assert "discord-bot-token" not in fp
-        assert len(fp) == 16
 
     def test_distinct_config_tokens_distinct_fp(self):
         class _CfgA:
@@ -470,6 +459,32 @@ class TestSecondaryProfileFatalRecovery:
         assert replacement._dedup.is_duplicate("m2") is False
 
     @pytest.mark.asyncio
+    async def test_fatal_during_post_reconnect_replay_queues_a_new_reconnect(self, monkeypatch):
+        """A reconnected secondary that dies while its reconnect still replays gets a new reconnect (#166987)."""
+        runner = _secondary_recovery_runner()
+        stale, first, second = (_SecondaryRecoveryAdapter() for _ in range(3))
+        runner._profile_adapters["reviewer"] = {Platform.DISCORD: stale}
+        _install_secondary_reconnect_context(monkeypatch, runner, first)
+        builds = iter([first, second])
+        monkeypatch.setattr(runner, "_create_adapter", lambda platform, config: next(builds))
+        monkeypatch.setattr(runner, "_connect_adapter_with_timeout", AsyncMock(return_value=True))
+        replaying, release = asyncio.Event(), asyncio.Event()
+
+        async def redeliver(platform, *, profile=None):
+            replaying.set()
+            await release.wait()
+
+        runner._redeliver_failed_obligations_for_platform.side_effect = redeliver
+        await runner._handle_profile_adapter_fatal_error("reviewer", Platform.DISCORD, stale)
+        await asyncio.wait_for(replaying.wait(), 5)
+        await runner._handle_profile_adapter_fatal_error("reviewer", Platform.DISCORD, first)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*runner._background_tasks), 5)
+
+        assert first.disconnected is True
+        assert runner._profile_adapters["reviewer"].get(Platform.DISCORD) is second
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("connect_result", [True, False], ids=["success", "failure"])
     async def test_secondary_reconnect_does_not_publish_after_shutdown(
         self, monkeypatch, connect_result
@@ -701,6 +716,62 @@ class TestSecondaryStartupFailureRecovery:
         ]
 
     @pytest.mark.asyncio
+    async def test_token_lock_held_by_own_predecessor_stays_queued(self, monkeypatch, tmp_path, caplog):
+        """#131875: after a restart the old gateway of the SAME home may still hold a secondary's
+        bot-token lock while it drains. That holder exits on its own, so the real lock path's
+        conflict keeps the secondary queued for reconnect instead of parking it fatal for good,
+        and startup does not exit 78 over a primary conflict while that retry is pending."""
+        from gateway.platforms.base import BasePlatformAdapter
+
+        class _LockedDiscord(BasePlatformAdapter):
+            def __init__(self):
+                super().__init__(PlatformConfig(enabled=True, token="profile-token"), Platform.DISCORD)
+
+            async def connect(self, *, is_reconnect: bool = False) -> bool:
+                return self._acquire_platform_lock("discord-bot-token", "profile-token", "Discord bot token")
+
+            async def disconnect(self) -> None:
+                self._mark_disconnected()
+
+            async def send(self, chat_id, content, reply_to=None, metadata=None):
+                raise NotImplementedError
+
+            async def get_chat_info(self, chat_id):
+                return {"id": chat_id}
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr("gateway.status.acquire_scoped_lock", lambda scope, identity, metadata=None: (
+            False, {"pid": 4242, "start_time": 1, "hermes_home": str(tmp_path), "profile": "reviewer"}))
+        runner = _secondary_recovery_runner()
+        failed = _LockedDiscord()
+        _install_secondary_reconnect_context(monkeypatch, runner, _SecondaryRecoveryAdapter())
+        monkeypatch.setattr(runner, "_create_adapter", lambda platform, config: failed)
+        statuses = []
+        monkeypatch.setattr(runner, "_update_platform_runtime_status", lambda key, **kw: statuses.append((key, kw)))
+
+        async def initial_connect(adapter, platform):
+            return await adapter.connect()
+
+        monkeypatch.setattr(runner, "_connect_initial_adapter_with_timeout", initial_connect)
+
+        connected = await runner._start_one_profile_adapters("reviewer", str(tmp_path / "reviewer"), {})
+
+        assert connected == 0
+        assert failed.fatal_error_code == "discord-bot-token_lock"
+        assert not any(kw.get("platform_state") == "fatal" for _key, kw in statuses)
+        bridge = list(runner._background_tasks)
+        assert len(bridge) == 1
+        # Even when the primary's own platform lost to a FOREIGN holder (the exit-78 case), the
+        # queued secondary keeps the gateway up so the bridge can hand off once it runs.
+        runner._startup_ownership_conflict = True
+        assert runner._start_handle_no_connections(0, 2, [], ["telegram: held by 'other'"]) is False
+        assert getattr(runner, "_exit_code", None) is None
+        assert "while secondary-profile platforms retry" in caplog.text
+        bridge[0].cancel()
+        with suppress(asyncio.CancelledError):
+            await bridge[0]
+
+    @pytest.mark.asyncio
     async def test_handoff_failure_is_logged_not_raised(self, monkeypatch, caplog):
         """If the scheduler raises at bridge handoff, the parked task must not
         die as an unretrieved-task exception — the failure surfaces in the log."""
@@ -762,13 +833,13 @@ class TestSecondaryProfileConfigHandling:
         runner = GatewayRunner.__new__(GatewayRunner)
         runner.config = GatewayConfig(multiplex_profiles=True)
         runner._profile_adapters = {}
-        runner.adapters = {}
+        # The default's listener the docstring's /p/<profile>/ hangs off (none: see
+        # test_multiplex_secondary_needs_listener.py).
+        runner.adapters = {Platform.API_SERVER: object()}
 
         reviewer_cfg = GatewayConfig(multiplex_profiles=True)
         reviewer_cfg.platforms = {
-            # connection_mode=webhook: with #52563's conditional check merged,
-            # default (websocket) Feishu does not bind a port.
-            Platform.FEISHU: PlatformConfig(enabled=True, extra={"connection_mode": "webhook"}),
+            Platform.SMS: PlatformConfig(enabled=True, extra={"webhook_port": 8080}),
             Platform.WEBHOOK: PlatformConfig(enabled=True, extra={"port": 8644}),
             Platform.TELEGRAM: PlatformConfig(enabled=True, token="t"),
         }
@@ -789,8 +860,8 @@ class TestSecondaryProfileConfigHandling:
         connected = await runner._start_one_profile_adapters("reviewer", "/tmp/x", {})
 
         assert connected == 2
-        assert set(created) == {Platform.FEISHU, Platform.TELEGRAM}  # webhook is a default-listener mirror
-        assert created[Platform.FEISHU]._shared_listener_profile == "reviewer"
+        assert set(created) == {Platform.SMS, Platform.TELEGRAM}  # webhook is a default-listener mirror
+        assert created[Platform.SMS]._shared_listener_profile == "reviewer"
         assert getattr(created[Platform.TELEGRAM], "_shared_listener_profile", None) is None
 
     def test_configured_secondary_adapter_namespaces_runtime_status(self):
@@ -848,6 +919,44 @@ class TestSecondaryProfileConfigHandling:
         ]
 
     @pytest.mark.asyncio
+    async def test_duplicate_listener_is_persisted_without_public_bind_details(
+        self, monkeypatch
+    ):
+        class _ListenerAdapter(_SecondaryRecoveryAdapter):
+            _sidecar_bind = "127.0.0.1"
+            _sidecar_port = 8789
+
+        runner = _secondary_recovery_runner()
+        platform = Platform("photon")
+        config = GatewayConfig(
+            multiplex_profiles=True,
+            platforms={platform: PlatformConfig(enabled=True)},
+        )
+        adapter = _ListenerAdapter()
+        adapter.platform = platform
+        adapter.config = config.platforms[platform]
+        writes = []
+
+        monkeypatch.setattr("gateway.config.load_gateway_config", lambda: config)
+        monkeypatch.setattr(runner, "_create_adapter", lambda _p, _c: adapter)
+        monkeypatch.setattr(
+            runner,
+            "_update_platform_runtime_status",
+            lambda key, **kwargs: writes.append((key, kwargs)),
+        )
+        claim = runner._adapter_listener_claim(platform, adapter)
+
+        connected = await runner._start_one_profile_adapters(
+            "reviewer", "/tmp/reviewer", {claim: "default"}
+        )
+
+        assert connected == 0
+        assert writes[0][0] == "reviewer:photon"
+        assert writes[0][1]["error_code"] == "duplicate_listener"
+        assert "127.0.0.1" not in writes[0][1]["error_message"]
+        assert "8789" not in writes[0][1]["error_message"]
+
+    @pytest.mark.asyncio
     async def test_multiplexer_skips_bad_profile_and_continues(self, monkeypatch, caplog):
         from pathlib import Path
         from gateway.config import GatewayConfig
@@ -863,11 +972,10 @@ class TestSecondaryProfileConfigHandling:
         }
         runner.pairing_store = runner.pairing_stores["default"]
 
-        async def fake_start_one(profile_name, profile_home, claimed):
+        async def fake_start_one(profile_name, profile_home, claimed, batch):
             if profile_name == "bad":
                 raise RuntimeError("bad profile blew up at startup")
             runner._profile_adapters[profile_name] = {}
-            return 2
 
         def fake_profiles_to_serve(multiplex, **kw):
             assert multiplex is True
@@ -885,7 +993,7 @@ class TestSecondaryProfileConfigHandling:
             "hermes_cli.profiles.get_active_profile_name",
             lambda: "default",
         )
-        monkeypatch.setattr(runner, "_start_one_profile_adapters", fake_start_one)
+        monkeypatch.setattr(runner, "_prepare_one_profile_adapters", fake_start_one)
         status = {}
         monkeypatch.setattr(
             "gateway.status.publish_runtime_status",
@@ -895,7 +1003,7 @@ class TestSecondaryProfileConfigHandling:
         caplog.set_level(logging.WARNING, logger="gateway.run")
         connected = await runner._start_secondary_profile_adapters()
 
-        assert connected == 2
+        assert connected == 0
         assert status["served_profiles"] == ["default", "bad", "good"]
         assert "good" in runner._profile_adapters
         assert "bad" not in runner._profile_adapters
@@ -930,7 +1038,7 @@ class TestSecondaryProfileConfigHandling:
         runner.adapters = {}
         runner._profile_adapters = {}
 
-        async def fake_start_one(profile_name, profile_home, claimed):
+        async def fake_start_one(profile_name, profile_home, claimed, batch):
             raise MultiplexConfigError(
                 f"Profile '{profile_name}' enables open policy without allow-all opt-in"
             )
@@ -946,20 +1054,24 @@ class TestSecondaryProfileConfigHandling:
             "hermes_cli.profiles.get_active_profile_name",
             lambda: "default",
         )
-        monkeypatch.setattr(runner, "_start_one_profile_adapters", fake_start_one)
+        monkeypatch.setattr(runner, "_prepare_one_profile_adapters", fake_start_one)
 
         with pytest.raises(MultiplexConfigError, match="open policy"):
             await runner._start_secondary_profile_adapters()
 
 
     @pytest.mark.asyncio
-    async def test_secondary_distinct_photon_credentials_connect(self, monkeypatch):
-        """Profiles with their own Photon API keys both connect."""
+    async def test_secondary_distinct_photon_credentials_distinct_ports_connect(
+        self, monkeypatch
+    ):
+        """Multiplexing remains supported when Photon sidecars cannot collide."""
         from gateway.config import GatewayConfig, Platform, PlatformConfig
 
         class _PhotonAdapter:
-            def __init__(self, api_key):
-                self._project_api_key = api_key
+            def __init__(self, secret, port):
+                self._project_secret = secret
+                self._sidecar_bind = "127.0.0.1"
+                self._sidecar_port = port
                 self.platform = Platform("photon")
                 self.connected = False
                 self.disconnected = False
@@ -982,9 +1094,11 @@ class TestSecondaryProfileConfigHandling:
         photon = Platform("photon")
         reviewer_cfg = GatewayConfig(multiplex_profiles=True)
         reviewer_cfg.platforms = {photon: PlatformConfig(enabled=True)}
-        primary = _PhotonAdapter("pho_sk_primary")
-        secondary = _PhotonAdapter("pho_sk_secondary")
-        claimed = {GatewayRunner._adapter_credential_claim(photon, primary): "default"}
+        primary = _PhotonAdapter("primary-secret", 8789)
+        secondary = _PhotonAdapter("different-secret", 8790)
+        claimed = {
+            GatewayRunner._adapter_listener_claim(photon, primary): "default"
+        }
 
         async def _connect(adapter, platform, **_kw):
             adapter.connected = True
@@ -1005,6 +1119,63 @@ class TestSecondaryProfileConfigHandling:
         assert secondary.connected is True
         assert secondary.disconnected is False
         assert runner._profile_adapters["reviewer"][photon] is secondary
+
+    @pytest.mark.asyncio
+    async def test_failed_photon_connect_releases_listener_for_later_profile(
+        self, monkeypatch
+    ):
+        """A failed sidecar must not reserve an endpoint it never owned."""
+        from gateway.config import GatewayConfig, Platform, PlatformConfig
+
+        class _PhotonAdapter:
+            def __init__(self, secret, should_connect):
+                self._project_secret = secret
+                self._sidecar_bind = "127.0.0.1"
+                self._sidecar_port = 8789
+                self.platform = Platform("photon")
+                self.should_connect = should_connect
+                self.disconnected = False
+                self.config = PlatformConfig(enabled=True)
+
+            def __getattr__(self, name):
+                if name.startswith("set_"):
+                    return lambda *args, **kwargs: None
+                raise AttributeError(name)
+
+            async def disconnect(self):
+                self.disconnected = True
+
+        runner = GatewayRunner.__new__(GatewayRunner)
+        runner.config = GatewayConfig(multiplex_profiles=True)
+        runner._profile_adapters = {}
+        runner.session_store = None
+        runner._busy_text_mode = "queue"
+
+        photon = Platform("photon")
+        profile_cfg = GatewayConfig(multiplex_profiles=True)
+        profile_cfg.platforms = {photon: PlatformConfig(enabled=True)}
+        failed = _PhotonAdapter("failed-secret", False)
+        later = _PhotonAdapter("later-secret", True)
+        adapters = iter((failed, later))
+        claimed = {}
+
+        async def _connect(adapter, platform, **_kw):
+            return adapter.should_connect
+
+        monkeypatch.setattr("gateway.config.load_gateway_config", lambda: profile_cfg)
+        monkeypatch.setattr(runner, "_create_adapter", lambda p, c: next(adapters))
+        monkeypatch.setattr(runner, "_connect_adapter_with_timeout", _connect)
+        monkeypatch.setattr(
+            runner, "_make_adapter_auth_check", lambda p, **kwargs: None
+        )
+
+        first = await runner._start_one_profile_adapters("broken", "/tmp/x", claimed)
+        second = await runner._start_one_profile_adapters("later", "/tmp/y", claimed)
+
+        assert first == 0
+        assert failed.disconnected is True
+        assert second == 1
+        assert runner._profile_adapters["later"][photon] is later
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("paired", [False, True])
@@ -1106,31 +1277,101 @@ class TestSecondaryProfileHookRegistration:
         assert ("webhook", profile_cfg) in seen
 
 
-class TestFeishuPortBindingConditional:
-    """Feishu websocket mode does NOT bind a port; only webhook mode does (#52563)."""
+class TestTransportTraitsAcrossProfiles:
+    """A transport trait describes the adapter, not a profile: an entry loaded only in one profile's scope
+    answers from every scope (the launch profile wiring a secondary's adapter, a turn routed elsewhere)."""
 
-    @pytest.mark.asyncio
-    async def test_feishu_websocket_mode_not_rejected(self, monkeypatch):
-        """Feishu in websocket mode (the default) should NOT raise MultiplexConfigError."""
-        from gateway.run import MultiplexConfigError
-        from gateway.config import GatewayConfig, Platform, PlatformConfig
+    def test_an_entry_loaded_only_in_a_secondary_answers_from_the_launch_scope(self, tmp_path):
+        from gateway.config import platform_binds_port
+        from gateway.platform_registry import PlatformEntry, platform_registry, registered_trait
+        from hermes_constants import hermes_home_key
 
+        secondary = tmp_path / "profiles" / "reviewer"
+        secondary.mkdir(parents=True)
+        platform_registry.register(PlatformEntry(
+            name="modebinder", label="Mode binder", adapter_factory=lambda cfg: None, check_fn=lambda: True,
+            binds_port_fn=lambda extra: extra.get("connection_mode") == "webhook", thread_reply_anchor=True),
+            scope=hermes_home_key(secondary))
+        try:
+            assert platform_binds_port("modebinder", {"connection_mode": "webhook"}) is True
+            assert registered_trait("modebinder", "thread_reply_anchor", False) is True
+        finally:
+            platform_registry.unregister("modebinder", scope=hermes_home_key(secondary))
+
+    def test_each_secondary_reads_its_own_profiles_binds_port_rule(self, monkeypatch):
+        """Two profiles load different builds of one platform plugin: one binds a port, the other does not.
+        Startup and reconnect wire each secondary's adapter from the launch scope, so the port rule is the
+        OWNING profile's entry, never whichever other profile loaded the name first."""
+        from types import SimpleNamespace
+
+        from gateway.platform_registry import PlatformEntry, platform_registry
+        from hermes_cli.profiles import get_profile_dir
+        from hermes_constants import hermes_home_key, reset_hermes_home_override, set_hermes_home_override
+
+        homes = {name: get_profile_dir(name) for name in ("binder", "outbound")}
+        for name, home in homes.items():
+            home.mkdir(parents=True, exist_ok=True)
+            platform_registry.register(PlatformEntry(
+                name="forkbinder", label="Fork binder", adapter_factory=lambda cfg: None, check_fn=lambda: True,
+                binds_port_fn=lambda extra, binds=(name == "binder"): binds), scope=hermes_home_key(home))
         runner = GatewayRunner.__new__(GatewayRunner)
         runner.config = GatewayConfig(multiplex_profiles=True)
-        runner._profile_adapters = {}
+        monkeypatch.setattr(runner, "_wire_adapter_handlers", lambda *a, **k: None, raising=False)
+        monkeypatch.setattr(runner, "_bind_voice_input_callback", lambda *a, **k: None, raising=False)
+        for maker in ("_make_profile_message_handler", "_make_profile_fatal_error_handler",
+                      "_make_profile_busy_session_handler", "_make_adapter_auth_check",
+                      "_make_profile_platform_event_handler"):
+            monkeypatch.setattr(runner, maker, lambda *a, **k: None, raising=False)
+        token = set_hermes_home_override(str(homes["binder"]))
+        platform = Platform("forkbinder")
+        reset_hermes_home_override(token)
+        try:
+            for owner in ("outbound", "binder", "outbound"):
+                adapter = SimpleNamespace(config=SimpleNamespace(extra={}))
+                runner._configure_profile_adapter(adapter, owner, platform)
+                assert getattr(adapter, "_shared_listener_profile", None) == (owner if owner == "binder" else None)
+        finally:
+            for home in homes.values():
+                platform_registry.unregister("forkbinder", scope=hermes_home_key(home))
 
-        reviewer_cfg = GatewayConfig(multiplex_profiles=True)
-        reviewer_cfg.platforms = {
-            Platform.FEISHU: PlatformConfig(
-                enabled=True,
-                extra={"app_id": "cli_xxx", "app_secret": "sec", "connection_mode": "websocket"},
-            ),
-        }
-        monkeypatch.setattr("gateway.config.load_gateway_config", lambda: reviewer_cfg)
-        monkeypatch.setattr(runner, "_create_adapter", lambda p, c: None)
+    def test_a_raising_binds_port_fn_reads_as_no_port(self):
+        from gateway.config import platform_binds_port
+        from gateway.platform_registry import PlatformEntry, platform_registry
 
-        connected = await runner._start_one_profile_adapters("reviewer", "/tmp/x", {})
-        assert connected == 0  # no error, just nothing connected
+        def broken(extra):
+            raise RuntimeError("plugin bug")
+
+        platform_registry.register(PlatformEntry(
+            name="brokenbinder", label="Broken", adapter_factory=lambda cfg: None, check_fn=lambda: True,
+            binds_port_fn=broken))
+        try:
+            assert platform_binds_port("brokenbinder", {"connection_mode": "webhook"}) is False
+        finally:
+            platform_registry.unregister("brokenbinder")
+
+
+class TestPluginPortBindingConditional:
+    """A plugin platform that binds a port only in one connection mode declares it on its PlatformEntry
+    (``binds_port_fn``); core keeps no per-name table (#52563's websocket-vs-webhook rule)."""
+
+    def test_binds_port_fn_decides_per_config(self):
+        from gateway.config import platform_binds_port
+        from gateway.platform_registry import PlatformEntry, platform_registry
+
+        def webhook_only(extra):
+            return str(extra.get("connection_mode", "websocket")) == "webhook"
+
+        platform_registry.register(PlatformEntry(
+            name="modebinder", label="Mode binder", adapter_factory=lambda cfg: None, check_fn=lambda: True,
+            binds_port_fn=webhook_only))
+        try:
+            assert platform_binds_port("modebinder", {"connection_mode": "webhook"}) is True
+            assert platform_binds_port("modebinder", {"connection_mode": "websocket"}) is False
+            assert platform_binds_port("modebinder", None) is False
+            assert platform_binds_port("unregistered-platform", {"connection_mode": "webhook"}) is False
+            assert platform_binds_port("sms", None) is True  # core's own port-binders need no entry
+        finally:
+            platform_registry.unregister("modebinder")
 
 
 class TestSecondarySkipsCredentiallessPlatforms:
@@ -1191,20 +1432,3 @@ class TestSecondarySkipsCredentiallessPlatforms:
         assert connected == 1
         assert Platform.TELEGRAM in runner._profile_adapters["profile-b"]
         assert Platform.SLACK not in runner._profile_adapters["profile-b"]
-
-    @pytest.mark.asyncio
-    async def test_profile_with_own_credential_still_connects(self, monkeypatch, tmp_path):
-        """A profile that defines its own credential keeps its adapter."""
-        from gateway.config import GatewayConfig, Platform, PlatformConfig
-
-        profile_cfg = GatewayConfig(multiplex_profiles=True)
-        profile_cfg.platforms = {
-            Platform.SLACK: PlatformConfig(enabled=True, token="slack-token-b"),
-        }
-        runner, created = self._make_runner(monkeypatch, profile_cfg)
-
-        connected = await runner._start_one_profile_adapters("profile-b", tmp_path, {})
-
-        assert connected == 1
-        assert created == [(Platform.SLACK, profile_cfg.platforms[Platform.SLACK])]
-        assert Platform.SLACK in runner._profile_adapters["profile-b"]

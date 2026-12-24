@@ -64,7 +64,7 @@ async def test_telegram_group_voice_note_wakes_on_the_spoken_wake_word(tmp_path,
     transcribe, calls = _stt(spoken)
     adapter = _telegram(opt_in)
     msg = _voice_note()
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         await adapter._handle_media_message(SimpleNamespace(message=msg, update_id=1), SimpleNamespace())
 
     assert adapter.handle_message.await_count == (1 if admitted else 0)
@@ -73,6 +73,49 @@ async def test_telegram_group_voice_note_wakes_on_the_spoken_wake_word(tmp_path,
         event = adapter.handle_message.await_args.args[0]
         assert event.message_type == MessageType.VOICE and event.reply_expected is True
         assert len(event.media_urls) == 1 and event.media_types == ["audio/ogg"]
+
+
+@pytest.mark.asyncio
+async def test_telegram_spoken_gate_omits_mount_from_retry_logs(tmp_path, monkeypatch, caplog):
+    from plugins.platforms.telegram import telegram_media_fetch
+
+    monkeypatch.setattr(telegram_media_fetch, "FETCH_RETRY_DELAYS", (0, 0))
+    adapter = _telegram(True)
+    mount = tmp_path / "private-mount"
+    adapter.config.extra["local_bot_api_root"] = str(mount)
+    path = mount / "voice/file_1.oga"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(OGG)
+    msg = _voice_note()
+    msg.voice.get_file = AsyncMock(return_value=SimpleNamespace(file_path="/server/123:example/voice/file_1.oga"))
+    with patch("pathlib.Path.read_bytes", side_effect=PermissionError(13, "Permission denied", str(path))):
+        await adapter._handle_media_message(SimpleNamespace(message=msg, update_id=1), SimpleNamespace())
+
+    assert msg.voice.get_file.await_count == 3
+    assert caplog.text.count("fetch failed on attempt") == 2
+    assert mount.name not in caplog.text
+    assert path.name not in caplog.text
+    assert caplog.text.count("PermissionError") == 3
+
+
+@pytest.mark.asyncio
+async def test_telegram_spoken_gate_reads_mounted_voice_note(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    adapter = _telegram(True)
+    adapter.config.extra["local_bot_api_root"] = str(tmp_path)
+    (tmp_path / "voice").mkdir()
+    (tmp_path / "voice/file_1.oga").write_bytes(OGG)
+    msg = _voice_note()
+    download = AsyncMock(side_effect=RuntimeError("not available over HTTP"))
+    msg.voice.get_file = AsyncMock(return_value=SimpleNamespace(
+        file_path="/server/123:example/voice/file_1.oga", download_as_bytearray=download))
+    transcribe, calls = _stt("hermes, hello")
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
+        await adapter._handle_media_message(SimpleNamespace(message=msg, update_id=1), SimpleNamespace())
+
+    download.assert_not_awaited()
+    assert len(calls) == 1
+    adapter.handle_message.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -86,7 +129,7 @@ async def test_the_turn_reuses_the_gate_transcript(tmp_path):
     clip.write_bytes(OGG)
     recaptured = tmp_path / "admitted.ogg"
     transcribe, calls = _stt("hermes, what is on today")
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         assert await spoken_mention_clips([str(clip)], [re.compile(p) for p in PATTERNS]) == [str(clip)]
         recaptured.write_bytes(clip.read_bytes())
         runner = GatewayInboundTranscriptionMixin()
@@ -116,7 +159,7 @@ async def test_whatsapp_group_voice_note_wakes_on_the_spoken_wake_word(tmp_path,
     data = {"chatId": "123@g.us", "senderId": "1555@s.whatsapp.net", "isGroup": True, "body": "[ptt received]",
             "hasMedia": True, "mediaType": "ptt", "mime": "audio/ogg", "mediaUrls": [str(clip)], "messageId": "m1"}
     transcribe, calls = _stt(spoken)
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         event = await adapter._build_message_event(data)
 
     assert len(calls) == 1
@@ -125,6 +168,57 @@ async def test_whatsapp_group_voice_note_wakes_on_the_spoken_wake_word(tmp_path,
         assert event.media_urls == [str(clip)] and event.text == "" and event.reply_expected is True
     # Bridge-cached: the bridge's quotedMediaCache still points here for a later quoted reply.
     assert clip.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spoken,admitted", [("hermes, what is on today", True), ("lunch?", False)])
+async def test_photon_group_voice_note_wakes_on_the_spoken_wake_word(tmp_path, monkeypatch, spoken, admitted):
+    import base64
+    from plugins.platforms.photon.adapter import PhotonAdapter
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "p")
+    monkeypatch.setenv("PHOTON_PROJECT_SECRET", "s")
+    adapter = PhotonAdapter(PlatformConfig(enabled=True, token="", extra={
+        "require_mention": True, "mention_patterns": PATTERNS, "voice_mention_patterns": True}))
+    adapter.handle_message = AsyncMock()
+    transcribe, calls = _stt(spoken)
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
+        await adapter._dispatch_inbound({
+            "messageId": "v1", "space": {"id": "group-guid", "type": "group", "phone": None},
+            "sender": {"id": "+15551234567"}, "timestamp": "2026-05-14T19:06:32.000Z",
+            "content": {"type": "voice", "name": "voice.ogg", "mimeType": "audio/ogg",
+                        "data": base64.b64encode(OGG).decode()}})
+
+    assert len(calls) == 1
+    assert adapter.handle_message.await_count == (1 if admitted else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spoken,admitted", [("hermes, what is on today", True), ("just chatting about lunch", False)])
+async def test_photon_grouped_voice_payload_matches_spoken_wake_word(tmp_path, monkeypatch, spoken, admitted):
+    """Photon's ``group`` envelope can carry the voice item (with a photo beside it): only the audio is
+    transcribed, and a rejected envelope leaves none of its cached files behind."""
+    import base64
+    from plugins.platforms.photon.adapter import PhotonAdapter
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "p")
+    monkeypatch.setenv("PHOTON_PROJECT_SECRET", "s")
+    adapter = PhotonAdapter(PlatformConfig(enabled=True, token="", extra={
+        "require_mention": True, "mention_patterns": PATTERNS, "voice_mention_patterns": True}))
+    adapter.handle_message = AsyncMock()
+    transcribe, calls = _stt(spoken)
+    content = {"type": "group", "items": [
+        {"content": {"type": "attachment", "name": "p.png", "mimeType": "image/png", "data": base64.b64encode(b"\x89PNG").decode()}},
+        {"content": {"type": "voice", "name": "voice.ogg", "mimeType": "audio/ogg", "data": base64.b64encode(OGG).decode()}}]}
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
+        await adapter._dispatch_inbound({
+            "messageId": "grouped-v1", "space": {"id": "group-guid", "type": "group", "phone": None},
+            "sender": {"id": "+15551234567"}, "timestamp": "2026-05-14T19:06:32.000Z", "content": content})
+
+    assert len(calls) == 1 and calls[0].endswith(".ogg")
+    assert adapter.handle_message.await_count == int(admitted)
+    cached = [p for p in tmp_path.rglob("*") if p.is_file() and p.suffix in (".png", ".ogg")]
+    assert len(cached) == (2 if admitted else 0)
 
 
 @pytest.mark.asyncio
@@ -145,9 +239,9 @@ async def test_bluebubbles_group_voice_memo_wakes_on_the_spoken_wake_word(tmp_pa
     body = json.dumps({"type": "new-message", "data": {
         "guid": "m1", "text": "", "handle": {"address": "+15555550100"}, "isFromMe": False, "isGroup": True,
         "chats": [{"guid": "iMessage;+;group-chat"}], "attachments": [{"guid": "a1", "mimeType": "audio/ogg"}]}}).encode()
-    request = SimpleNamespace(query={"password": "secret"}, headers={}, read=AsyncMock(return_value=body))
+    request = SimpleNamespace(query={"password": adapter._webhook_secret}, headers={}, read=AsyncMock(return_value=body))
     transcribe, calls = _stt(spoken)
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         await adapter._handle_webhook(request)
         await asyncio.sleep(0)
 
@@ -174,12 +268,13 @@ async def test_a_bluebubbles_memo_from_an_unauthorized_sender_is_never_fetched_o
     body = json.dumps({"type": "new-message", "data": {
         "guid": "m1", "text": "", "handle": {"address": "+155****0100"}, "isFromMe": False, "isGroup": True,
         "chats": [{"guid": "iMessage;+;group-chat"}], "attachments": [{"guid": "a1", "mimeType": "audio/ogg"}]}}).encode()
-    request = SimpleNamespace(query={"password": "secret"}, headers={}, read=AsyncMock(return_value=body))
+    request = SimpleNamespace(query={"password": adapter._webhook_secret}, headers={}, read=AsyncMock(return_value=body))
     transcribe, calls = _stt("hermes, what is on today")
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         await adapter._handle_webhook(request)
         await asyncio.sleep(0)
 
+    request.read.assert_awaited_once()
     adapter._download_attachment.assert_not_awaited()
     assert calls == []
     assert adapter.handle_message.await_count == 0
@@ -199,7 +294,7 @@ async def test_disabled_stt_never_transcribes_at_the_gate_even_with_local_fallba
     def fallback(path, _model=None):
         local.append(path)
         return {"success": True, "transcript": "hermes, what is on today", "provider": "local"}
-    with patch("tools.transcription_tools.transcribe_audio_local_fallback", side_effect=fallback):
+    with patch("speech.transcription.transcriber.transcribe_audio_local_fallback", side_effect=fallback):
         assert await spoken_mention_clips([str(clip)], [re.compile(p) for p in PATTERNS]) == []
     assert local == []
 
@@ -233,11 +328,106 @@ async def test_telegram_gate_transcribes_in_the_routed_profile(tmp_path, monkeyp
     adapter = _telegram(True)
     adapter.gateway_runner = SimpleNamespace(_async_profile_scope_for_source=scope,
                                              _profile_name_for_source=lambda *_a, **_k: None)
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         await adapter._handle_media_message(SimpleNamespace(message=_voice_note(), update_id=1), SimpleNamespace())
 
     assert entered == ["-100"] and homes == [str(routed)]
     assert adapter.handle_message.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["events", "bytes"])
+async def test_photon_voice_backlog_rejects_newest_and_recovers_on_cancel(tmp_path, monkeypatch, caplog, limit):
+    import asyncio
+    import json
+    from plugins.platforms.photon import adapter as photon
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "p")
+    monkeypatch.setenv("PHOTON_PROJECT_SECRET", "s")
+    adapter = photon.PhotonAdapter(PlatformConfig(enabled=True, token="", extra={
+        "require_mention": True, "mention_patterns": PATTERNS, "voice_mention_patterns": True}))
+    adapter.set_authorization_check(lambda user, *_: user == "alice")
+    adapter.send = AsyncMock()
+    adapter._dispatch_inbound = AsyncMock()
+
+    def line(mid, content, user="alice"):
+        return json.dumps({"messageId": mid, "space": {"type": "group", "id": "room"},
+                           "sender": {"id": user}, "content": content}, ensure_ascii=False)
+
+    voice = {"type": "voice", "data": "YQ=="}
+    first = line("1", voice)
+    payload = {"type": "group", "items": [
+        {"content": {"type": "text", "text": "hermes"}},
+        {"content": {"type": "attachment", "name": "📷", "data": "Yg=="}}]}
+    attachment = line("2", payload)
+    if limit == "bytes":
+        monkeypatch.setattr(photon, "_MAX_ORDERED_BYTES", len((first + attachment).encode()) - 1, raising=False)
+    else:
+        monkeypatch.setattr(photon, "_MAX_ORDERED_EVENTS", 1, raising=False)
+    await adapter._on_inbound_line(first)
+    await adapter._on_inbound_line(attachment)
+    await adapter._on_inbound_line(attachment)  # replay must not send a second notice
+    await adapter._on_inbound_line(line("3", payload, "other"))
+    await adapter._on_inbound_line(line("4", {"type": "text", "text": "Hermes, /stop"}))
+    if limit == "events":
+        await adapter._on_inbound_line(line("6", {"type": "poll_option", "title": "yes"}))
+        await adapter._on_inbound_line(line("7", {"type": "reaction", "targetDirection": "outbound"}))
+        await adapter._on_inbound_line(line("8", {"type": "text", "text": "unrelated"}))
+    assert len(adapter._background_tasks) == 1
+    await adapter.cancel_background_tasks()  # even before the first task starts
+    expected = ["2", "6", "7"] if limit == "events" else ["2"]
+    assert [call.kwargs["reply_to"] for call in adapter.send.await_args_list] == expected
+    assert all(call.args[0] == "room" and "resend" in call.args[1] for call in adapter.send.await_args_list)
+    assert "backlog" in caplog.text
+    assert [call.args[0]["messageId"] for call in adapter._dispatch_inbound.await_args_list] == ["4"]
+
+    await adapter._on_inbound_line(line("5", {"type": "voice", "data": "A" * 128}))
+    await asyncio.gather(*adapter._background_tasks)
+    assert adapter._dispatch_inbound.await_args is not None
+    assert adapter._dispatch_inbound.await_args.args[0]["messageId"] == "5"
+    assert adapter.send.await_count == len(expected)
+
+
+@pytest.mark.asyncio
+async def test_photon_gate_stt_never_holds_the_inbound_reader(tmp_path, monkeypatch):
+    """A slow group voice note delays only its own chat: another chat's message (a /stop) is
+    dispatched meanwhile, and a later message in the SAME chat still arrives after the note."""
+    import asyncio
+    import base64
+    import json
+    import threading
+    from plugins.platforms.photon.adapter import PhotonAdapter
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "p")
+    monkeypatch.setenv("PHOTON_PROJECT_SECRET", "s")
+    adapter = PhotonAdapter(PlatformConfig(enabled=True, token="", extra={
+        "require_mention": True, "mention_patterns": PATTERNS, "voice_mention_patterns": True}))
+    seen = []
+    adapter.handle_message = AsyncMock(side_effect=lambda e: seen.append(e.message_id))
+    release = threading.Event()
+
+    def slow(path, _model=None, _source=None):
+        release.wait(10)
+        return {"success": True, "transcript": "hermes, what is on today", "provider": "fake"}
+
+    def line(mid, space, content):
+        return json.dumps({"messageId": mid, "space": space, "sender": {"id": "+15551234567"},
+                           "timestamp": "2026-05-14T19:06:32.000Z", "content": content})
+    group = {"id": "group-guid", "type": "group", "phone": None}
+    dm = {"id": "dm-guid", "type": "dm", "phone": "+15551234567"}
+    voice = {"type": "voice", "name": "v.ogg", "mimeType": "audio/ogg", "data": base64.b64encode(OGG).decode()}
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=slow):
+        await asyncio.wait_for(adapter._on_inbound_line(line("v1", group, voice)), 2)
+        await asyncio.wait_for(adapter._on_inbound_line(line("t1", group, {"type": "text", "text": "hermes later"})), 2)
+        await asyncio.wait_for(adapter._on_inbound_line(line("s1", dm, {"type": "text", "text": "/stop"})), 2)
+        assert seen == ["s1"]
+        release.set()
+        for _ in range(200):
+            if len(seen) == 3:
+                break
+            await asyncio.sleep(0.02)
+    assert seen == ["s1", "v1", "t1"]
 
 
 @pytest.mark.asyncio
@@ -251,7 +441,7 @@ async def test_the_gate_honours_the_runners_stt_setting(tmp_path, monkeypatch):
     clip.write_bytes(OGG)
     adapter = SimpleNamespace(gateway_runner=SimpleNamespace(config=SimpleNamespace(stt_enabled=False)))
     transcribe, calls = _stt("hermes, what is on today")
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         assert await spoken_mention_clips([str(clip)], [re.compile(p) for p in PATTERNS], adapter=adapter) == []
     assert calls == []
 
@@ -271,7 +461,7 @@ async def test_a_gate_transcript_never_crosses_profiles(tmp_path):
     transcribe, calls = _stt("hermes, what is on today")
     runner = GatewayInboundTranscriptionMixin()
     runner.config = SimpleNamespace(stt_enabled=True)
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         token = set_hermes_home_override(str(tmp_path / "a"))
         try:
             assert await spoken_mention_clips([str(clip)], [re.compile(p) for p in PATTERNS], keep=frozenset({str(clip)}))
@@ -306,8 +496,8 @@ async def test_the_turn_notes_name_its_own_audio_never_the_gate_copy(tmp_path):
         return {"success": True, "transcript": "hermes, what is on today", "provider": "fake"}
     runner = GatewayInboundTranscriptionMixin()
     runner.config = SimpleNamespace(stt_enabled=True)
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe), \
-            patch("tools.transcription_tools.transcribe_audio_local_fallback", return_value={"success": False}):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe), \
+            patch("speech.transcription.transcriber.transcribe_audio_local_fallback", return_value={"success": False}):
         assert await spoken_mention_clips([str(p) for p in gate], [re.compile(p) for p in PATTERNS])
         turn = [tmp_path / "turn_1.ogg", tmp_path / "turn_2.ogg"]
         for src, dst in zip(gate, turn):
@@ -332,10 +522,211 @@ async def test_a_sender_the_runner_refuses_is_never_transcribed(tmp_path):
                              _is_user_authorized_for_source=lambda src: asked.append(src.user_id) or False)
     adapter = SimpleNamespace(gateway_runner=runner, _canonicalize=lambda _src: None)
     transcribe, calls = _stt("hermes, what is on today")
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         assert await spoken_mention_clips([str(clip)], [re.compile(p) for p in PATTERNS], adapter=adapter,
                                           source=SimpleNamespace(user_id="blocked")) == []
     assert asked == ["blocked"] and calls == []
+
+
+@pytest.mark.asyncio
+async def test_photon_document_first_envelope_still_sends_its_spoken_audio_to_stt(tmp_path, monkeypatch):
+    """A group envelope whose first item is a document normalises to DOCUMENT, which the runner never
+    transcribes; admitted by speech, its audio must still reach the turn's STT pass."""
+    import base64
+    from gateway.run_inbound import GatewayInboundMixin
+    from plugins.platforms.photon.adapter import PhotonAdapter
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "p")
+    monkeypatch.setenv("PHOTON_PROJECT_SECRET", "s")
+    adapter = PhotonAdapter(PlatformConfig(enabled=True, token="", extra={
+        "require_mention": True, "mention_patterns": PATTERNS, "voice_mention_patterns": True}))
+    adapter.handle_message = AsyncMock()
+    transcribe, _calls = _stt("hermes, read this")
+    content = {"type": "group", "items": [
+        {"content": {"type": "attachment", "name": "a.pdf", "mimeType": "application/pdf", "data": base64.b64encode(b"%PDF").decode()}},
+        {"content": {"type": "voice", "name": "voice.ogg", "mimeType": "audio/ogg", "data": base64.b64encode(OGG).decode()}}]}
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
+        await adapter._dispatch_inbound({
+            "messageId": "dv1", "space": {"id": "group-guid", "type": "group", "phone": None},
+            "sender": {"id": "+15551234567"}, "timestamp": "2026-05-14T19:06:32.000Z", "content": content})
+
+    event = adapter.handle_message.await_args.args[0]
+    _images, stt_paths, audio_files, _videos = GatewayInboundMixin._classify_inbound_media(event, False)
+    assert len(stt_paths) == 1 and stt_paths[0].endswith(".ogg") and audio_files == []
+
+
+@pytest.mark.asyncio
+async def test_a_group_control_command_never_waits_on_an_earlier_voice_check(tmp_path, monkeypatch):
+    """A same-group ``/stop`` sent while an earlier voice note is still at gate STT is dispatched at
+    once (the base adapter's guards route it); ordinary text still waits behind the note."""
+    import asyncio
+    import base64
+    import json
+    import threading
+    from plugins.platforms.photon.adapter import PhotonAdapter
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "p")
+    monkeypatch.setenv("PHOTON_PROJECT_SECRET", "s")
+    adapter = PhotonAdapter(PlatformConfig(enabled=True, token="", extra={
+        "require_mention": True, "mention_patterns": PATTERNS, "voice_mention_patterns": True}))
+    seen = []
+    adapter.handle_message = AsyncMock(side_effect=lambda e: seen.append(e.message_id))
+    release = threading.Event()
+
+    def slow(path, _model=None, _source=None):
+        release.wait(10)
+        return {"success": True, "transcript": "hermes, what is on today", "provider": "fake"}
+
+    def line(mid, content):
+        return json.dumps({"messageId": mid, "space": {"id": "group-guid", "type": "group", "phone": None},
+                           "sender": {"id": "+15551234567"}, "timestamp": "2026-05-14T19:06:32.000Z", "content": content})
+    voice = {"type": "voice", "name": "v.ogg", "mimeType": "audio/ogg", "data": base64.b64encode(OGG).decode()}
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=slow):
+        await asyncio.wait_for(adapter._on_inbound_line(line("v1", voice)), 2)
+        await asyncio.wait_for(adapter._on_inbound_line(line("t1", {"type": "text", "text": "hermes later"})), 2)
+        # Photon's group mention gate needs the wake word on a command too.
+        await asyncio.wait_for(adapter._on_inbound_line(line("s1", {"type": "text", "text": "/stop hermes"})), 2)
+        assert seen == ["s1"]
+        release.set()
+        for _ in range(200):
+            if len(seen) == 3:
+                break
+            await asyncio.sleep(0.02)
+    assert seen == ["s1", "v1", "t1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [
+    {"type": "attachment", "name": "p.png", "mimeType": "image/png", "data": "iVBORw0KGgoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
+    {"type": "attachment", "name": "a.pdf", "mimeType": "application/pdf", "data": "JVBERi0xLjQ="},
+])
+async def test_a_busy_session_sends_only_the_admitted_envelopes_audio_to_stt(tmp_path, monkeypatch, first):
+    """An envelope speech admitted is VOICE; when it lands on a busy session (interrupt, steer, queue
+    drain) only its audio enters STT, never the photo or PDF beside it."""
+    import base64
+    from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin
+    from plugins.platforms.photon.adapter import PhotonAdapter
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "p")
+    monkeypatch.setenv("PHOTON_PROJECT_SECRET", "s")
+    adapter = PhotonAdapter(PlatformConfig(enabled=True, token="", extra={
+        "require_mention": True, "mention_patterns": PATTERNS, "voice_mention_patterns": True}))
+    adapter.handle_message = AsyncMock()
+    transcribe, _calls = _stt("hermes, look at this")
+    content = {"type": "group", "items": [{"content": first}, {"content": {
+        "type": "voice", "name": "v.ogg", "mimeType": "audio/ogg", "data": base64.b64encode(OGG).decode()}}]}
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
+        await adapter._dispatch_inbound({
+            "messageId": "mx1", "space": {"id": "group-guid", "type": "group", "phone": None},
+            "sender": {"id": "+15551234567"}, "timestamp": "2026-05-14T19:06:32.000Z", "content": content})
+
+    event = adapter.handle_message.await_args.args[0]
+    assert event.message_type == MessageType.VOICE and len(event.media_urls) == 2
+    stt_paths = GatewayInboundTranscriptionMixin._pending_event_audio_paths(None, event)
+    assert len(stt_paths) == 1 and stt_paths[0].endswith(".ogg")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/new hermes"])
+async def test_a_session_command_keeps_its_place_behind_an_earlier_voice_note(tmp_path, monkeypatch, command):
+    """Only the running-agent escape hatches skip the per-chat order: a ``/new``, ``/undo`` or
+    ``/status`` sent after a voice note still at gate STT runs after that note, as on Telegram."""
+    import asyncio
+    import base64
+    import json
+    import threading
+    from plugins.platforms.photon.adapter import PhotonAdapter
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "p")
+    monkeypatch.setenv("PHOTON_PROJECT_SECRET", "s")
+    adapter = PhotonAdapter(PlatformConfig(enabled=True, token="", extra={
+        "require_mention": True, "mention_patterns": PATTERNS, "voice_mention_patterns": True}))
+    seen = []
+    adapter.handle_message = AsyncMock(side_effect=lambda e: seen.append(e.message_id))
+    release = threading.Event()
+
+    def slow(path, _model=None, _source=None):
+        release.wait(10)
+        return {"success": True, "transcript": "hermes, what is on today", "provider": "fake"}
+
+    def line(mid, content):
+        return json.dumps({"messageId": mid, "space": {"id": "group-guid", "type": "group", "phone": None},
+                           "sender": {"id": "+15551234567"}, "timestamp": "2026-05-14T19:06:32.000Z", "content": content})
+    voice = {"type": "voice", "name": "v.ogg", "mimeType": "audio/ogg", "data": base64.b64encode(OGG).decode()}
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=slow):
+        await asyncio.wait_for(adapter._on_inbound_line(line("v1", voice)), 2)
+        await asyncio.wait_for(adapter._on_inbound_line(line("c1", {"type": "text", "text": command})), 2)
+        await asyncio.wait_for(adapter._on_inbound_line(line("t1", {"type": "text", "text": "hermes later"})), 2)
+        assert seen == []  # an inline dispatch would have landed during _on_inbound_line
+        release.set()
+        for _ in range(200):
+            if len(seen) == 3:
+                break
+            await asyncio.sleep(0.02)
+    assert seen == ["v1", "c1", "t1"]
+
+
+@pytest.mark.asyncio
+async def test_a_photon_caf_sent_as_octet_stream_is_transcribed_as_the_voice_it_counts_as(tmp_path, monkeypatch):
+    """A ``.caf`` attachment with a generic ``application/octet-stream`` MIME counts as voice, so it
+    reaches gate STT (and the turn's) like any other voice note instead of being dropped unheard."""
+    import base64
+    from gateway.run_inbound import GatewayInboundMixin
+    from plugins.platforms.photon.adapter import PhotonAdapter
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "p")
+    monkeypatch.setenv("PHOTON_PROJECT_SECRET", "s")
+    adapter = PhotonAdapter(PlatformConfig(enabled=True, token="", extra={
+        "require_mention": True, "mention_patterns": PATTERNS, "voice_mention_patterns": True}))
+    adapter.handle_message = AsyncMock()
+    transcribe, calls = _stt("hermes, what is on today")
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
+        await adapter._dispatch_inbound({
+            "messageId": "caf2", "space": {"id": "group-guid", "type": "group", "phone": None},
+            "sender": {"id": "+15551234567"}, "timestamp": "2026-05-14T19:06:32.000Z",
+            "content": {"type": "attachment", "name": "Audio Message.caf", "mimeType": "application/octet-stream",
+                        "data": base64.b64encode(b"caff" + b"\x00" * 60).decode()}})
+
+    assert len(calls) == 1 and adapter.handle_message.await_count == 1
+    event = adapter.handle_message.await_args.args[0]
+    _images, stt_paths, _audio_files, _videos = GatewayInboundMixin._classify_inbound_media(event, False)
+    assert stt_paths == event.media_urls and len(stt_paths) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_threaded_reply_stop_never_waits_on_an_earlier_voice_check(tmp_path, monkeypatch):
+    """A ``/stop`` sent as an iMessage threaded reply is still an escape hatch: it is dispatched while
+    an earlier voice note in the same group is at gate STT, not queued behind it."""
+    import asyncio
+    import base64
+    import json
+    import threading
+    from plugins.platforms.photon.adapter import PhotonAdapter
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "p")
+    monkeypatch.setenv("PHOTON_PROJECT_SECRET", "s")
+    adapter = PhotonAdapter(PlatformConfig(enabled=True, token="", extra={
+        "require_mention": True, "mention_patterns": PATTERNS, "voice_mention_patterns": True}))
+    seen = []
+    adapter.handle_message = AsyncMock(side_effect=lambda e: seen.append(e.message_id))
+    release = threading.Event()
+
+    def slow(path, _model=None, _source=None):
+        release.wait(10)
+        return {"success": True, "transcript": "hermes, what is on today", "provider": "fake"}
+
+    def line(mid, content):
+        return json.dumps({"messageId": mid, "space": {"id": "group-guid", "type": "group", "phone": None},
+                           "sender": {"id": "+15551234567"}, "timestamp": "2026-05-14T19:06:32.000Z", "content": content})
+    voice = {"type": "voice", "name": "v.ogg", "mimeType": "audio/ogg", "data": base64.b64encode(OGG).decode()}
+    stop = {"type": "reply", "targetMessageId": "old", "content": {"type": "text", "text": "/stop hermes"}}
+    try:
+        with patch("speech.transcription.transcriber.transcribe_audio", side_effect=slow):
+            await asyncio.wait_for(adapter._on_inbound_line(line("v1", voice)), 2)
+            await asyncio.wait_for(adapter._on_inbound_line(line("s1", stop)), 2)
+            assert seen == ["s1"]
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio
@@ -364,9 +755,9 @@ async def test_a_bluebubbles_memo_beside_a_file_sends_only_its_audio_to_stt_and_
         "guid": "m1", "text": "", "handle": {"address": "+15555550100"}, "isFromMe": False, "isGroup": True,
         "chats": [{"guid": "iMessage;+;group-chat"}],
         "attachments": [{"guid": "a1", **memo}, {"guid": "d1", **other}]}}).encode()
-    request = SimpleNamespace(query={"password": "secret"}, headers={}, read=AsyncMock(return_value=body))
+    request = SimpleNamespace(query={"password": adapter._webhook_secret}, headers={}, read=AsyncMock(return_value=body))
     transcribe, calls = _stt("hermes, look at this")
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         await adapter._handle_webhook(request)
         await asyncio.sleep(0)
 

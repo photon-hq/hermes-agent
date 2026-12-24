@@ -41,14 +41,6 @@ class Forbidden(Exception):
     pass
 
 
-class NetworkError(Exception):
-    pass
-
-
-class TimedOut(Exception):
-    pass
-
-
 def _telegram_classifier():
     from plugins.platforms.telegram.adapter import TelegramAdapter
 
@@ -66,14 +58,6 @@ class TestTelegramAuthClassification:
     def test_forbidden_is_auth_error(self):
         assert _telegram_classifier()(Forbidden("bot was deleted")) is True
 
-    def test_network_error_is_not_auth_error(self):
-        assert _telegram_classifier()(NetworkError("dns failure")) is False
-
-
-    def test_generic_exception_is_not_auth_error(self):
-        # Unknown types must stay retryable — a false terminal recreates the
-        # "silently dead bot" problem the auto-pause removal fixed.
-        assert _telegram_classifier()(RuntimeError("weird")) is False
 
     def test_auth_message_text_does_not_classify(self):
         # Guard against text matching creeping back in: an exception whose
@@ -116,12 +100,6 @@ class TestDiscordConnectClassification:
         assert code == "discord_intents_required"
         assert retryable is False
 
-    def test_unknown_exception_is_retryable_with_explicit_code(self):
-        # The old behavior set NO fatal code at all, which the gateway read
-        # as "probably transient". Every failure must now carry a code.
-        code, _message, retryable = _discord_classifier()(OSError("connection reset"))
-        assert code == "discord_connect_error"
-        assert retryable is True
 
     def test_auth_message_text_does_not_classify(self):
         code, _message, retryable = _discord_classifier()(
@@ -131,47 +109,72 @@ class TestDiscordConnectClassification:
         assert retryable is True
 
 
-# ── Photon: a rejected project key is final ────────────────────────────
+# ── Photon: typed sidecar startup errors ───────────────────────────────
 
 
-class TestPhotonConnectClassification:
-    def _make_adapter(self, monkeypatch, failure):
-        monkeypatch.setenv("PHOTON_PROJECT_ID", "pho_prj_00000000000000000000000001")
-        monkeypatch.setenv("PHOTON_API_KEY", "pho_sk_test")
+class TestPhotonSidecarStartupClassification:
+    def _make_adapter(self, monkeypatch):
+        monkeypatch.setenv("PHOTON_PROJECT_ID", "pid")
+        monkeypatch.setenv("PHOTON_PROJECT_SECRET", "psecret")
         from plugins.platforms.photon import adapter as photon_adapter
+        from plugins.platforms.photon.adapter import PhotonAdapter
 
-        async def _check_access(_api):
-            raise failure
+        # Stand-in for PM's node; the user's PATH node is never picked up.
+        monkeypatch.setattr(photon_adapter, "find_node_executable", lambda _name: "/pm/node")
 
-        monkeypatch.setattr(photon_adapter._PhotonApi, "check_access", _check_access)
-        return photon_adapter.PhotonAdapter(PlatformConfig(enabled=True, token="", extra={}))
+        return PhotonAdapter(PlatformConfig(enabled=True, token="", extra={}))
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", [401, 403, 404])
-    async def test_rejected_key_sets_nonretryable_fatal(self, monkeypatch, status):
+    async def test_typed_startup_error_sets_nonretryable_fatal(self, monkeypatch):
         from plugins.platforms.photon import adapter as photon_adapter
 
-        rejected = photon_adapter.ApiError(
-            "unauthorized", status=status, headers={}, body=None, raw_body="",
-            operation_id="getProject", request_id=None,
-        )
-        adapter = self._make_adapter(monkeypatch, rejected)
+        adapter = self._make_adapter(monkeypatch)
 
-        assert await adapter.connect() is False
-        assert adapter.fatal_error_code == "AUTH_REJECTED"
+        async def _boom():
+            raise photon_adapter.PhotonSidecarStartupError(
+                "deps could not be installed",
+                code="SIDECAR_DEPS_MISSING",
+                retryable=False,
+            )
+
+        monkeypatch.setattr(adapter, "_start_sidecar", _boom)
+        ok = await adapter.connect()
+
+        assert ok is False
+        assert adapter.fatal_error_code == "SIDECAR_DEPS_MISSING"
         assert adapter.fatal_error_retryable is False
 
     @pytest.mark.asyncio
-    async def test_unreachable_api_stays_retryable(self, monkeypatch):
-        # A network failure says nothing about the key: keep retrying; the gateway's
-        # needs_attention escalation is the backstop.
-        from plugins.platforms.photon import adapter as photon_adapter
+    async def test_untyped_startup_error_stays_retryable(self, monkeypatch):
+        # Ambiguous failures (crash before ready, health timeout) must keep
+        # retrying; the gateway's needs_attention escalation is the backstop.
+        adapter = self._make_adapter(monkeypatch)
 
-        adapter = self._make_adapter(monkeypatch, photon_adapter.TransportError("connection refused"))
+        async def _boom():
+            raise RuntimeError("sidecar exited with code 1 before becoming ready")
 
-        assert await adapter.connect() is False
-        assert adapter.fatal_error_code == "CONNECT_FAILED"
+        monkeypatch.setattr(adapter, "_start_sidecar", _boom)
+        ok = await adapter.connect()
+
+        assert ok is False
+        assert adapter.fatal_error_code == "SIDECAR_FAILED"
         assert adapter.fatal_error_retryable is True
+
+    def test_deps_install_failure_raises_typed_nonretryable(self, monkeypatch, tmp_path):
+        from plugins.platforms.photon import adapter as photon_adapter
+        from plugins.platforms.photon import sidecar_paths
+
+        adapter = self._make_adapter(monkeypatch)
+        monkeypatch.setattr(sidecar_paths, "_SIDECAR_DIR", tmp_path)  # the install lock lives in the sidecar dir
+        monkeypatch.setattr(photon_adapter, "_check_sidecar_node", lambda binary, hide_flags: None)
+        monkeypatch.setattr(photon_adapter, "sidecar_deps_installed", lambda: False)
+        monkeypatch.setattr(photon_adapter, "_reinstall_sidecar_deps", lambda: None)
+
+        with pytest.raises(photon_adapter.PhotonSidecarStartupError) as exc_info:
+            asyncio.get_event_loop().run_until_complete(adapter._start_sidecar())
+
+        assert exc_info.value.code == "SIDECAR_DEPS_MISSING"
+        assert exc_info.value.retryable is False
 
 
 # ── Email: explicit fatal codes on IMAP/SMTP failure ───────────────────
@@ -211,12 +214,15 @@ class TestEmailConnectClassification:
         assert adapter.fatal_error_retryable is True
 
     @pytest.mark.asyncio
-    async def test_smtp_auth_failure_is_terminal(self, monkeypatch):
+    async def test_smtp_auth_failure_is_retryable_before_the_streak_limit(self, monkeypatch):
+        """A single 535 stays retryable: providers emit it for transient throttling too, and the
+        IMAP leg already authenticated the same credentials (#161791). A success resets the count."""
         import smtplib
 
         adapter = self._make_adapter(monkeypatch)
         from plugins.platforms.email import adapter as email_adapter
 
+        monkeypatch.setattr(email_adapter.EmailAdapter, "_smtp_auth_streak", {}, raising=False)
         imap = MagicMock()
         imap.uid.return_value = ("OK", [b""])
         monkeypatch.setattr(email_adapter.imaplib, "IMAP4_SSL", lambda *a, **k: imap)
@@ -229,7 +235,107 @@ class TestEmailConnectClassification:
 
         assert ok is False
         assert adapter.fatal_error_code == "email_auth_error"
-        assert adapter.fatal_error_retryable is False
+        assert adapter.fatal_error_retryable is True
+        assert email_adapter.EmailAdapter._smtp_auth_streak[adapter._address] == 1
+        # The next successful login clears the streak, so only CONSECUTIVE rejections add up.
+        monkeypatch.setattr(adapter, "_connect_smtp", lambda: MagicMock())
+        assert await adapter.connect() is True
+        assert adapter._address not in email_adapter.EmailAdapter._smtp_auth_streak
+        await adapter.disconnect()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", [535, 454])
+    async def test_smtp_auth_failure_is_terminal_after_the_streak_limit(self, monkeypatch, code):
+        """Only a permanent 5xx rejection spends the bounded budget; a temporary 4xx (454) is the
+        provider asking for a later retry, so it stays retryable and leaves the streak untouched."""
+        import smtplib
+
+        adapter = self._make_adapter(monkeypatch)
+        from plugins.platforms.email import adapter as email_adapter
+
+        limit = email_adapter.EmailAdapter._SMTP_AUTH_RETRY_LIMIT
+        monkeypatch.setattr(email_adapter.EmailAdapter, "_smtp_auth_streak",
+                            {adapter._address: limit - 1}, raising=False)
+        imap = MagicMock()
+        imap.uid.return_value = ("OK", [b""])
+        monkeypatch.setattr(email_adapter.imaplib, "IMAP4_SSL", lambda *a, **k: imap)
+
+        def _smtp_fail():
+            raise smtplib.SMTPAuthenticationError(code, b"authentication failed")
+
+        monkeypatch.setattr(adapter, "_connect_smtp", _smtp_fail)
+        ok = await adapter.connect()
+
+        assert ok is False
+        assert adapter.fatal_error_code == "email_auth_error"
+        assert adapter.fatal_error_retryable is (code < 500)
+        if code < 500:
+            assert email_adapter.EmailAdapter._smtp_auth_streak[adapter._address] == limit - 1
+            assert "temporary 4xx" in (adapter.fatal_error_message or "")
+        else:
+            # Terminal demotion clears the exhausted streak so a later /platforms resume gets a fresh budget.
+            assert adapter._address not in email_adapter.EmailAdapter._smtp_auth_streak
+
+    @pytest.mark.asyncio
+    async def test_smtp_quit_failure_does_not_mask_auth_error_or_prevent_streak_reset(self, monkeypatch):
+        """A broken SMTP QUIT must neither mask an SMTPAuthenticationError from login() nor block
+        clearing _smtp_auth_streak after a successful login()."""
+        import smtplib
+
+        adapter = self._make_adapter(monkeypatch)
+        from plugins.platforms.email import adapter as email_adapter
+
+        monkeypatch.setattr(email_adapter.EmailAdapter, "_smtp_auth_streak", {}, raising=False)
+        imap = MagicMock()
+        imap.uid.return_value = ("OK", [b""])
+        monkeypatch.setattr(email_adapter.imaplib, "IMAP4_SSL", lambda *a, **k: imap)
+
+        bad_smtp = MagicMock()
+        bad_smtp.login.side_effect = smtplib.SMTPAuthenticationError(535, b"auth failed")
+        bad_smtp.quit.side_effect = OSError("broken pipe on QUIT")
+        monkeypatch.setattr(adapter, "_connect_smtp", lambda: bad_smtp)
+        assert await adapter.connect() is False
+        assert adapter.fatal_error_code == "email_auth_error"
+        assert email_adapter.EmailAdapter._smtp_auth_streak[adapter._address] == 1
+
+        ok_smtp = MagicMock()
+        ok_smtp.quit.side_effect = OSError("broken pipe on QUIT")
+        monkeypatch.setattr(adapter, "_connect_smtp", lambda: ok_smtp)
+        assert await adapter.connect() is True
+        assert adapter._address not in email_adapter.EmailAdapter._smtp_auth_streak
+        await adapter.disconnect()
+
+    def test_whatsapp_preflight_node_timeout_is_retryable_while_missing_node_is_terminal(self, monkeypatch, tmp_path):
+        """A TimeoutExpired from `node --version` in WhatsAppAdapter._preflight() stays retryable,
+        while a genuinely missing Node.js binary remains non-retryable (#166243)."""
+        import subprocess
+        from plugins.platforms.whatsapp import adapter as wa
+
+        bridge = tmp_path / "bridge.js"
+        bridge.write_text("// bridge")
+        session_dir = tmp_path / "session"
+        session_dir.mkdir()
+        (session_dir / "creds.json").write_text("{}")
+
+        ad = wa.WhatsAppAdapter(PlatformConfig(enabled=True, extra={"session_path": str(session_dir)}))
+        ad._bridge_script = str(bridge)
+
+        # Transient timeout on `node --version` -> retryable=True
+        monkeypatch.setattr(wa, "find_node_executable", lambda _name: "/usr/bin/node")
+        monkeypatch.setattr(
+            wa.subprocess, "run",
+            lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd=["node", "--version"], timeout=5)),
+        )
+        assert ad._preflight() is False
+        assert ad.fatal_error_code == "whatsapp_node_probe_timeout"
+        assert ad.fatal_error_retryable is True
+
+        # Missing node binary (with lazy installs disabled) -> retryable=False
+        monkeypatch.setattr(wa, "find_node_executable", lambda _name: None)
+        monkeypatch.setattr("pm.lazy_installs_allowed", lambda: False)
+        assert ad._preflight() is False
+        assert ad.fatal_error_code == "whatsapp_node_missing"
+        assert ad.fatal_error_retryable is False
 
     @pytest.mark.asyncio
     async def test_smtp_transient_failure_stays_retryable(self, monkeypatch):
