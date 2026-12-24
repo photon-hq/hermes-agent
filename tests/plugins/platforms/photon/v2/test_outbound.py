@@ -155,7 +155,7 @@ async def test_a_number_resolves_to_its_direct_chat_and_never_a_group(photon_asy
     """Also in the form Spectrum saved a DM's id in, so a home channel kept from Spectrum still works."""
     photon_async_api.on("GET", SPACES, {"items": [photon_async_api.space(GROUP_ID, "group")], "nextPageToken": "page.two"},
                         {"items": [photon_async_api.space()]})
-    photon_async_api.on("GET", MESSAGES, {"items": [FakePhotonApi.message()]})
+    photon_async_api.serve_participants()
     photon_async_api.on("POST", MESSAGES, _sent())
     adapter = _adapter(known_routes=False)
 
@@ -170,14 +170,13 @@ async def test_a_number_resolves_to_its_direct_chat_and_never_a_group(photon_asy
 
 
 @pytest.mark.asyncio
-async def test_a_space_id_resolves_from_its_latest_message(photon_async_api):
-    photon_async_api.on("GET", MESSAGES, {"items": [FakePhotonApi.message(status="dispatched")]})
+async def test_a_space_id_resolves_to_the_line_in_it(photon_async_api):
+    photon_async_api.on("GET", f"{SPACES}/{FakePhotonApi.SPACE_ID}", photon_async_api.space())
+    photon_async_api.serve_participants()
     photon_async_api.on("POST", MESSAGES, _sent())
 
     assert (await _adapter(known_routes=False).send(FakePhotonApi.SPACE_ID, "hello")).success
 
-    [lookup] = photon_async_api.calls("GET", MESSAGES)
-    assert lookup.url.params["spaceId"] == FakePhotonApi.SPACE_ID
     assert _bodies(photon_async_api)[0]["senderId"] == FakePhotonApi.AGENT_ID
 
 
@@ -316,7 +315,7 @@ async def test_the_standalone_sender_texts_then_sends_every_file(photon_async_ap
     image.write_bytes(PNG)
     document.write_bytes(b"%PDF-1.4")
     photon_async_api.on("GET", SPACES, {"items": [photon_async_api.space()]})
-    photon_async_api.on("GET", MESSAGES, {"items": [FakePhotonApi.message()]})
+    photon_async_api.serve_participants()
     _accept_files(photon_async_api)
 
     result = await photon_adapter.standalone_send(

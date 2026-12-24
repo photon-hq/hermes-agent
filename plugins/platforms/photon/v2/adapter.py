@@ -168,7 +168,7 @@ class _PhotonApi:
 
     async def route(self, target: str) -> _Route:
         """The route for a space id, an E.164 number or the DM id Spectrum used for one (``any;-;+1555…``),
-        from what the line has already exchanged."""
+        in a conversation the line is already part of."""
         key = target.strip()
         by_space = key.startswith("pho_spc_")
         if not by_space:
@@ -177,24 +177,25 @@ class _PhotonApi:
                 raise _Unsendable("not a Photon space id (pho_spc_…) or an E.164 phone number")
         if cached := self._routes.get(key):
             return cached
-        space_id = key if by_space else await self._direct_space(key)
-        if space_id:
-            page = photon_auth._data(await self._call("list_messages", {"query": {"spaceId": space_id, "pageSize": 1}}))
-            for route in filter(None, map(_route_of, page.get("items") or [])):
-                self.remember(route, None if by_space else key)
-                return route
+        space = photon_auth._data(await self._call("get_space", spaceId=key)) if by_space else await self._direct_space(key)
+        if space:
+            for user_id in space["participantIds"]:
+                if photon_auth._data(await self._call("get_user", userId=user_id)).get("kind") == "agent":
+                    route = _Route(space["id"], user_id, space.get("kind") == "direct")
+                    self.remember(route, None if by_space else key)
+                    return route
         raise _Unsendable("no iMessage conversation with this target on the Photon project yet; "
                           "ask them to text your agent's number first")
 
-    async def _direct_space(self, phone: str) -> Optional[str]:
-        """The space id of the latest direct chat with ``phone``; never a group it is in."""
+    async def _direct_space(self, phone: str) -> Optional[dict[str, Any]]:
+        """The latest direct chat with ``phone``; never a group it is in."""
         query: dict[str, Any] = {"participantHandle": phone, "platform": "imessage", "pageSize": 100,
                                  "orderBy": "last_message_created_at", "order": "desc"}
         while True:
             page = photon_auth._data(await self._call("list_spaces", {"query": query}))
             for space in page.get("items") or []:
                 if space.get("kind") == "direct":
-                    return str(space["id"])
+                    return space
             if not page.get("nextPageToken"):
                 return None
             query["pageToken"] = page["nextPageToken"]

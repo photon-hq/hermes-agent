@@ -142,6 +142,16 @@ class FakePhotonApi:
                 "projectId": cls.PROJECT_ID, "reads": [], "updatedAt": cls.NOW}
 
     @classmethod
+    def stored_user(cls, user_id: str) -> dict:
+        """One of the two people in ``space()`` as ``GET /users/{id}`` returns it."""
+        who = (cls.LINE, "agent") if user_id == cls.AGENT_ID else (cls.PHONE, "human")
+        return {**cls.user(user_id, *who), "createdAt": cls.NOW, "updatedAt": cls.NOW}
+
+    def serve_participants(self) -> None:
+        for user_id in (self.PERSON_ID, self.AGENT_ID):
+            self.on("GET", f"/v1/projects/{self.PROJECT_ID}/users/{user_id}", self.stored_user(user_id))
+
+    @classmethod
     def envelope(cls, message: dict, event_type: str = "message.received") -> dict:
         """What a socket delivery carries for ``message``."""
         return {"apiVersion": "2026-07-01", "data": {"object": message, "projectId": cls.PROJECT_ID},
