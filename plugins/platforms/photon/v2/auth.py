@@ -2,7 +2,7 @@
 
 Calls go through Photon's own Python SDK (``photonhq-api``, the ``photon`` extra) against
 ``https://api.photon.codes/v1``. Setup signs the operator in with Photon's device login, or reuses
-the project credentials already in the environment, then finds or creates the project, mints a
+the project credentials already in the environment, then picks or creates the project, mints a
 project API key and assigns the operator's phone number to a shared iMessage line. The gateway
 only ever uses the project key; the device-login session exists for setup alone.
 
@@ -20,6 +20,7 @@ import os
 import socket
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, TypeVar
 
@@ -265,20 +266,46 @@ def list_organizations(token: str) -> list[dict[str, Any]]:
             for o in organizations]
 
 
-def find_project_by_name(token: str, organization_id: str, name: str) -> Optional[str]:
-    """Id of the organization's project named ``name`` (case-insensitive), or None."""
+def find_projects_by_name(token: str, organizations: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
+    """The projects named ``name`` (case-insensitive) in ``organizations``, the last used first, each with what
+    tells it from the others: when it was created, its phone numbers and its last message."""
     target = name.strip().lower()
-    query: dict[str, Any] = {"query": name}
+    found: list[dict[str, Any]] = []
     with _photon(token) as photon:
-        while True:
-            page = _data(photon.organizations.projects.list(
-                {"path": {"organizationId": organization_id}, "query": query}))
-            for project in page.get("projects") or []:
-                if (project.get("name") or "").strip().lower() == target:
-                    return str(project["projectId"])
-            if not page.get("nextPageToken"):
-                return None
-            query["pageToken"] = page["nextPageToken"]
+        for organization in organizations:
+            query: dict[str, Any] = {"query": name}
+            while True:
+                page = _data(photon.organizations.projects.list(
+                    {"path": {"organizationId": organization["organization_id"]}, "query": query}))
+                found += [{"project_id": str(p["projectId"]), "name": p["name"], "created_at": p["createdAt"],
+                           "organization_id": organization["organization_id"], "organization": organization["name"]}
+                          for p in page.get("projects") or [] if (p.get("name") or "").strip().lower() == target]
+                if not page.get("nextPageToken"):
+                    break
+                query["pageToken"] = page["nextPageToken"]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for project, activity in zip(found, pool.map(lambda p: _project_activity(photon, p["project_id"]), found)):
+                project.update(activity)
+    return sorted(found, key=lambda p: (p.get("last_message_at") or "", p["created_at"]), reverse=True)
+
+
+def _project_activity(photon: Any, project_id: str) -> dict[str, Any]:
+    """``numbers`` as ``(line, the person it was assigned to)``, with None for a dedicated line that serves
+    everyone, and ``last_message_at``. Empty when Photon would not say: a list of projects is no place to fail."""
+    path = {"projectId": project_id}
+    try:
+        latest = _data(photon.projects.list_messages(
+            {"path": path, "query": {"pageSize": 1, "order": "desc"}})).get("items") or []
+        if _data(photon.projects.platforms.get_imessage({"path": path})).get("mode") == "shared":
+            page = _data(photon.projects.platforms.imessage.assignments.list({"path": path, "query": {"pageSize": 100}}))
+            numbers = [(a["assignedPhoneNumber"], a["handle"]) for a in page.get("assignments") or []]
+        else:
+            people = [message.get(role) or {} for message in latest for role in ("sentBy", "receivedBy")]
+            numbers = [(p["handle"], None) for p in people if p.get("kind") == "agent"]
+    except PhotonError as e:
+        logger.debug("photon: could not read the activity of %s: %s", project_id, e)
+        return {}
+    return {"numbers": numbers, "last_message_at": latest[0]["createdAt"] if latest else None}
 
 
 def create_project(token: str, organization_id: str, name: str = DEFAULT_PROJECT_NAME) -> str:
@@ -361,11 +388,13 @@ def load_project_record() -> dict[str, Any]:
 
 def store_project_record(
     *, project_id: str, organization_id: Optional[str] = None,
-    api_key_id: Optional[str] = None, name: Optional[str] = None) -> None:
-    """Ids -> ``auth.json``. They select nothing: only ``PHOTON_API_KEY`` puts an install on Photon 2.0."""
+    api_key_id: Optional[str] = None, name: Optional[str] = None, unfinished: bool = False) -> None:
+    """Ids -> ``auth.json``. They select nothing: only ``PHOTON_API_KEY`` puts an install on Photon 2.0.
+    ``unfinished`` until setup has saved a key for a project it picked: the next run may pick another."""
     record: dict[str, Any] = {"project_id": project_id, "issued_at": _now()}
     record.update({k: v for k, v in (
-        ("organization_id", organization_id), ("api_key_id", api_key_id), ("name", name)) if v})
+        ("organization_id", organization_id), ("api_key_id", api_key_id), ("name", name),
+        ("unfinished", unfinished)) if v})
     _store_pool_record(_PROJECT, record)
 
 

@@ -379,6 +379,7 @@
     "plugins/platforms/photon/v2/auth.py pm.extras.ensure_and_bind": 1,
     "plugins/platforms/photon/v2/cli.py hermes_cli.colors.Colors": 1,
     "plugins/platforms/photon/v2/cli.py hermes_cli.colors.color": 1,
+    "plugins/platforms/photon/v2/cli.py hermes_cli.timefmt.relative_time": 1,
     "plugins/platforms/photon/v2/plugin.py gateway.platforms.send_targets.regex_stripped_parser": 1,
     "plugins/platforms/photon/v2/version.py gateway.config_env.saved_platform_settings": 1,
     "plugins/platforms/raft/adapter.py hermes_cli.process_identity.release_process_group_once_empty": 1,

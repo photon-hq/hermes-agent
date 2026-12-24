@@ -47,10 +47,16 @@ Photon**. Setup:
 
 1. **Signs you in** with a code you approve in the browser. It prints the URL,
    so it also works over SSH.
-2. **Finds or creates** the `Hermes Agent` project and creates an API key.
+2. **Creates a `Hermes Agent` project** and an API key. If you already have
+   projects with that name, it lists them with their phone numbers and last
+   message, and asks which one to reuse or whether to create another.
 3. **Assigns your number an iMessage line** and prints it.
 4. **Waits for your first text** to that line. Photon's shared lines can only
    message people who have texted them.
+
+Reuse a project only if no other Hermes runs on it: both would answer every
+message. `--project-name` looks for a project with another name, and is the way
+to reuse one from a script, where setup cannot ask.
 
 To skip the sign-in, set `PHOTON_PROJECT_ID` (`pho_prj_…`) and
 `PHOTON_API_KEY` (`pho_sk_…`) in `~/.hermes/.env` before you run it.

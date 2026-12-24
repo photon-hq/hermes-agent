@@ -148,14 +148,39 @@ def test_the_spectrum_number_is_offered_but_its_line_is_not(photon_home) -> None
 
 # -- Projects and keys ----------------------------------------------------------------
 
-def test_find_project_by_name_follows_pages(photon_api) -> None:
+def test_projects_of_a_name_come_from_every_page_and_organization(photon_api) -> None:
+    """The last used comes first, and one whose activity cannot be read is still listed."""
     path = f"/v1/organizations/{photon_api.ORG_ID}/projects"
+    used, second = f"/v1/projects/{PROJECT_ID}", "pho_org_00000000000000000000000002"
     photon_api.on("GET", path,
                   {"projects": [photon_api.project("pho_prj_other", "Other")], "nextPageToken": "p2"},
                   {"projects": [photon_api.project(PROJECT_ID, "hermes agent")]})
+    photon_api.on("GET", f"/v1/organizations/{second}/projects", {"projects": [photon_api.project("pho_prj_unread")]})
+    photon_api.on("GET", f"{used}/messages", {"items": [photon_api.message()]})
+    photon_api.on("GET", f"{used}/platforms/imessage", photon_api.shared_mode())
+    photon_api.on("GET", f"{used}/platforms/imessage/assignments", {"assignments": [photon_api.assignment(PHONE)]})
+    organizations = [{"organization_id": photon_api.ORG_ID, "name": "Acme"}, {"organization_id": second, "name": "Home"}]
 
-    assert photon_auth.find_project_by_name("acc", photon_api.ORG_ID, "Hermes Agent") == PROJECT_ID
+    last_used, unread = photon_auth.find_projects_by_name("acc", organizations, "Hermes Agent")
+
+    assert last_used == {
+        "project_id": PROJECT_ID, "name": "hermes agent", "created_at": photon_api.NOW,
+        "organization_id": photon_api.ORG_ID, "organization": "Acme",
+        "numbers": [("+16282679185", PHONE)], "last_message_at": photon_api.NOW}
+    assert (unread["project_id"], unread["organization"], "numbers" in unread) == ("pho_prj_unread", "Home", False)
     assert photon_api.calls("GET", path)[1].url.params["pageToken"] == "p2"
+
+
+def test_a_dedicated_line_is_named_by_its_last_message(photon_api) -> None:
+    project = f"/v1/projects/{PROJECT_ID}"
+    photon_api.on("GET", f"/v1/organizations/{photon_api.ORG_ID}/projects", {"projects": [photon_api.project()]})
+    photon_api.on("GET", f"{project}/messages", {"items": [photon_api.message(status="dispatched")]})
+    photon_api.on("GET", f"{project}/platforms/imessage", {"dedicatedLineAvailableNow": True, "mode": "dedicated"})
+
+    [found] = photon_auth.find_projects_by_name(
+        "acc", [{"organization_id": photon_api.ORG_ID, "name": "Acme"}], "Hermes Agent")
+
+    assert found["numbers"] == [(photon_api.LINE, None)]
 
 
 def test_key_limit_names_the_fix(photon_api) -> None:
