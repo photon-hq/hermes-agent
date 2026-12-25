@@ -95,6 +95,137 @@ def test_refused_key_is_replaced_and_the_old_one_revoked(photon_api, non_interac
     assert "pho_sk_new" not in out
 
 
+def test_a_failed_setup_leaves_the_old_key_working(photon_api, non_interactive, capsys) -> None:
+    """The refused key may still work for the gateway, so it is revoked only once a new one replaced it;
+    the new key, which nobody will use, is the one that goes."""
+    photon_auth.store_project_record(project_id=PROJECT_ID, api_key_id="pho_key_old")
+    photon_auth.save_runtime_credentials(PROJECT_ID, "pho_sk_old")
+    _signed_in()
+    photon_api.on("GET", _PROJECT, photon_api.problem(403, "FORBIDDEN"), photon_api.project())
+    photon_api.on("POST", f"{_PROJECT}/api-keys", (201, photon_api.api_key("pho_key_new", secret="pho_sk_new")))
+    photon_api.on("DELETE", f"{_PROJECT}/api-keys/pho_key_new", photon_api.api_key("pho_key_new"))
+    _line_routes(photon_api, texted=False)
+    photon_api.on("GET", _ASSIGNMENTS, {"assignments": []})
+    photon_api.on("POST", _ASSIGNMENTS, photon_api.problem(409, "SHARED_LINE_CAP_EXCEEDED", "no seat left"))
+
+    assert cli.setup(_args()) == 1
+
+    assert "no seat left" in capsys.readouterr().err
+    assert get_env_value("PHOTON_API_KEY") == "pho_sk_old"
+    assert photon_auth.load_project_record()["api_key_id"] == "pho_key_old"
+    assert [r.url.path.rsplit("/", 1)[1] for r in photon_api.requests if r.method == "DELETE"] == ["pho_key_new"]
+
+
+def test_a_number_out_of_shared_lines_can_use_a_project_that_has_it(photon_api, non_interactive, capsys) -> None:
+    """The first run records the project it created; ``--project-name`` still picks the other one."""
+    other = "pho_prj_00000000000000000000000002"
+    _signed_in()
+    org_projects = _new_project_routes(photon_api)
+    _line_routes(photon_api, texted=False)
+    photon_api.on("GET", _ASSIGNMENTS, {"assignments": []})
+    photon_api.on("POST", _ASSIGNMENTS, photon_api.problem(409, "SHARED_LINE_HANDLE_LIMIT_REACHED", "no lines left"))
+    photon_api.on("DELETE", f"{_PROJECT}/api-keys/pho_key_new", photon_api.api_key("pho_key_new"))
+
+    assert cli.setup(_args()) == 1
+    assert "--project-name" in capsys.readouterr().err
+
+    photon_api.on("GET", org_projects, {"projects": [photon_api.project(other, "Side Project")]})
+    photon_api.on("POST", f"/v1/projects/{other}/api-keys", (201, photon_api.api_key(secret="pho_sk_other")))
+    photon_api.on("GET", f"/v1/projects/{other}/platforms/imessage", photon_api.shared_mode())
+    photon_api.on("GET", f"/v1/projects/{other}/platforms/imessage/assignments",
+                  {"assignments": [photon_api.assignment(PHONE, LINE, opted_in=True)]})
+
+    assert cli.setup(_args(project_name="Side Project")) == 0
+    assert photon_auth.load_runtime_credentials() == (other, "pho_sk_other")
+
+
+_OLDER = "pho_prj_00000000000000000000000002"
+
+
+def _existing_projects(photon_api, monkeypatch, *answers: str) -> str:
+    """An account with two 'Hermes Agent' projects, the first in use, and an operator who types ``answers``;
+    returns the projects path."""
+    _signed_in()
+    org_projects = _new_project_routes(photon_api)
+    _line_routes(photon_api, texted=True)
+    photon_api.on("GET", org_projects, {"projects": [photon_api.project(_OLDER), photon_api.project()]})
+    photon_api.on("GET", f"{_PROJECT}/messages", {"items": [photon_api.message()]})
+    photon_api.on("GET", f"/v1/projects/{_OLDER}/messages", {"items": []})
+    photon_api.on("GET", f"/v1/projects/{_OLDER}/platforms/imessage", photon_api.shared_mode())
+    photon_api.on("GET", f"/v1/projects/{_OLDER}/platforms/imessage/assignments", {"assignments": []})
+    typed = iter(answers)
+
+    def _input(_prompt: str) -> str:
+        answer = next(typed)
+        if answer == "^C":
+            raise KeyboardInterrupt
+        return answer
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", _input)
+    return org_projects
+
+
+def test_an_existing_project_can_be_reused(photon_api, monkeypatch, capsys) -> None:
+    """The list tells the projects apart by number and last message; a typo asks again."""
+    org_projects = _existing_projects(photon_api, monkeypatch, "9", "1")
+
+    assert cli.setup(_args()) == 0
+
+    out = capsys.readouterr().out
+    in_use, unused = (next(line for line in out.splitlines() if f" {n}. " in line) for n in (1, 2))
+    assert f"{LINE} for {PHONE}" in in_use and "last message" in in_use
+    assert "no phone number" in unused and "no messages yet" in unused
+    assert "from 1 to 3" in out
+    assert photon_auth.load_runtime_credentials() == (PROJECT_ID, "pho_sk_new")
+    assert photon_api.calls("POST", org_projects) == []
+
+
+def test_a_new_project_is_the_default(photon_api, monkeypatch) -> None:
+    org_projects = _existing_projects(photon_api, monkeypatch, "")
+
+    assert cli.setup(_args()) == 0
+
+    assert len(photon_api.calls("POST", org_projects)) == 1
+
+
+def test_cancelling_the_choice_changes_nothing(photon_api, monkeypatch, capsys) -> None:
+    _existing_projects(photon_api, monkeypatch, "^C")
+
+    assert cli.setup(_args()) == 1
+
+    assert "cancelled" in capsys.readouterr().err
+    assert [r.url.path for r in photon_api.requests if r.method != "GET"] == []
+
+
+def test_a_rerun_after_a_failed_line_asks_again(photon_api, monkeypatch) -> None:
+    """The project of the failed run is only the default: it may be the reason it failed."""
+    _existing_projects(photon_api, monkeypatch, "2", "")
+    older = f"/v1/projects/{_OLDER}"
+    photon_api.on("GET", older, photon_api.project(_OLDER))
+    photon_api.on("POST", f"{older}/api-keys", (201, photon_api.api_key(secret="pho_sk_older")))
+    photon_api.on("DELETE", f"{older}/api-keys/pho_key_new", photon_api.api_key("pho_key_new"))
+    photon_api.on("POST", f"{older}/platforms/imessage/assignments",
+                  photon_api.problem(409, "SHARED_LINE_HANDLE_LIMIT_REACHED"), (201, photon_api.assignment(PHONE, LINE, opted_in=True)))
+
+    assert cli.setup(_args()) == 1
+    assert cli.setup(_args()) == 0
+
+    assert photon_auth.load_runtime_credentials() == (_OLDER, "pho_sk_older")
+    assert "unfinished" not in photon_auth.load_project_record()
+
+
+@pytest.mark.parametrize("project_name, created", [(None, 1), ("Hermes Agent", 0)])
+def test_with_nobody_to_ask_only_the_flag_reuses_a_project(
+        photon_api, non_interactive, monkeypatch, capsys, project_name, created) -> None:
+    org_projects = _existing_projects(photon_api, monkeypatch)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False, raising=False)
+
+    assert cli.setup(_args(project_name=project_name)) == 0
+
+    assert len(photon_api.calls("POST", org_projects)) == created
+    assert ("--project-name" in capsys.readouterr().out) == bool(created)
+
+
 def test_first_setup_creates_a_project_key_and_line(photon_api, non_interactive, capsys) -> None:
     """No first text yet, so routing is not reported live."""
     _signed_in()
