@@ -58,10 +58,13 @@ _ROUTES_MAX = 500
 _SENT_IDS_MAX = 1000
 _KEY_REJECTED_STATUSES = (401, 403, 404)
 _CURSOR_FILE = "photon_events.json"
-# Content that says nothing to the agent: conversation state, tapbacks and poll votes.
+# Content that says nothing to the agent: conversation state and poll votes.
 _SIGNAL_CONTENT_TYPES = {
     "message.read", "message.delete", "typing", "space.typing.update", "space.background.update",
-    "space.profile.share", "profile", "reaction", "poll.vote"}
+    "space.profile.share", "profile", "poll.vote"}
+# iMessage's own tapbacks by Photon's names for them; any other reaction is its emoji.
+_TAPBACKS = {"love": "❤️", "like": "👍", "dislike": "👎", "laugh": "😂", "emphasize": "‼️", "question": "❓"}
+_TAPBACK_NAMES = {emoji: name for name, emoji in _TAPBACKS.items()}
 _ATTACHMENT_CONTENT_TYPES = {"attachment", "voice", "sticker"}
 _XML_TAG_RE = re.compile(r"</?[a-zA-Z][^<>]*>")
 
@@ -320,6 +323,12 @@ def _app_card_text(content: dict[str, Any]) -> str:
     return "\n".join(dict.fromkeys(str(line) for line in lines if line)) or "[Photon app card with no text]"
 
 
+def _reaction_text(content: dict[str, Any]) -> str:
+    """A tapback as the synthetic text Hermes platforms use for one."""
+    name = str(content.get("reaction") or "")
+    return f"reaction:added:{_TAPBACKS.get(name, name) or '(image)'}"
+
+
 def _merge_parts(parts: list[_Normalized]) -> _Normalized:
     """One event for a group payload: texts joined, media in order, the first media part's type."""
     texts = [text for text, _, urls, _ in parts if not urls]
@@ -390,6 +399,7 @@ class PhotonV2Adapter(BasePlatformAdapter):
         self._ordered: set[asyncio.Task] = set()
         self._dedup = MessageDeduplicator(max_size=_DEDUP_MAX_SIZE, ttl_seconds=_DEDUP_WINDOW_SECONDS)
         self._sent_message_ids: dict[str, float] = {}
+        self._reaction_ids: dict[str, str] = {}  # message id -> our tapback on it, which is a message of its own
         self._typing_last_sent: dict[str, float] = {}
         # Group-chat mention gating (parity with Spectrum and BlueBubbles); DMs are never gated.
         require_mention = extra.get("require_mention")
@@ -584,9 +594,19 @@ class PhotonV2Adapter(BasePlatformAdapter):
         source = self.build_source(chat_id=route.space_id, chat_name=message["space"].get("name") or route.space_id,
                                    chat_type="dm" if route.direct else "group",
                                    user_id=user_id, user_name=user_id or None, message_id=message["id"])
+        reply: dict[str, Any] = {}
+        if parent_id := message.get("parentMessageId"):
+            stored = await asyncio.to_thread(_lookup_sent_text, route.space_id, parent_id)
+            reply = {"reply_to_message_id": parent_id, "reply_to_text": stored,
+                     "reply_to_is_own_message": parent_id in self._sent_message_ids or stored is not None}
+        # Only a tapback on a message we sent is meant for the agent, and it never carries a wake word.
+        reaction = content.get("type") == "reaction"
+        if reaction and not reply.get("reply_to_is_own_message"):
+            logger.debug("[photon] ignoring a reaction to a message we didn't send")
+            return
         # Mention gate BEFORE normalising: a dropped group message must not download attachments. A
         # voice note can only say the wake word out loud, so the opt-in spoken gate listens to it.
-        gated = not route.direct and self.require_mention
+        gated = not route.direct and self.require_mention and not reaction
         typed = gated and (self._message_matches_mention_patterns(_typed_text(content))
                            or _mentions_line(content, route.sender_id))
         spoken = gated and not typed and _carries_voice(content) and voice_mention_gate_enabled(self.config.extra)
@@ -606,11 +626,6 @@ class PhotonV2Adapter(BasePlatformAdapter):
             mtype = MessageType.VOICE  # speech admitted it: a document-first payload must still reach STT
         if gated:
             text = self._clean_mention_text(text)
-        reply: dict[str, Any] = {}
-        if parent_id := message.get("parentMessageId"):
-            stored = await asyncio.to_thread(_lookup_sent_text, route.space_id, parent_id)
-            reply = {"reply_to_message_id": parent_id, "reply_to_text": stored,
-                     "reply_to_is_own_message": parent_id in self._sent_message_ids or stored is not None}
         await self.handle_message(MessageEvent(
             text=text, message_type=mtype, source=source, message_id=message["id"], raw_message=message,
             timestamp=_parse_timestamp(message.get("createdAt") or ""), media_urls=media_urls,
@@ -625,6 +640,8 @@ class PhotonV2Adapter(BasePlatformAdapter):
         if ctype == "group":
             return _merge_parts([await self._normalize(p) for p in _content_parts(content)
                                  if p.get("type") not in _SIGNAL_CONTENT_TYPES])
+        if ctype == "reaction":
+            return _reaction_text(content), MessageType.TEXT, [], []
         if ctype == "app":
             return _app_card_text(content), MessageType.TEXT, [], []
         return f"[Photon content type not handled: {ctype}]", MessageType.TEXT, [], []
@@ -756,6 +773,44 @@ class PhotonV2Adapter(BasePlatformAdapter):
             await self._api.set_typing(await self._api.route(chat_id), active)
         except (photon_auth.PhotonError, _Unsendable) as e:
             logger.debug("[photon] typing=%s failed: %s", active, e)
+
+    # -- Reactions: 👀 while the agent works, then 👍/👎 (base.on_processing_complete), opt-in as on Spectrum ---
+
+    _OK_EMOJI = "👍"
+    _FAIL_EMOJI = "👎"
+
+    def _reactions_enabled(self) -> bool:
+        return str(_get_scoped_secret("PHOTON_REACTIONS", "false")).strip().lower() in {"true", "1", "yes", "on"}
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        if self._reactions_enabled() and event.message_id:
+            await self._add_reaction(event.source.chat_id, event.message_id, "👀")
+
+    async def _add_reaction(self, chat_id: str, message_id: str, emoji: str) -> bool:
+        """Tapback ``emoji`` onto a message. False when Photon refuses: a missing tapback is no reason to fail."""
+        if self._api is None:
+            return False
+        name = _TAPBACK_NAMES.get(emoji)
+        content = {"type": "reaction", "kind": "native" if name else "emoji", "reaction": name or emoji}
+        try:
+            reaction_id = await self._api.send(await self._api.route(chat_id), content, message_id)
+        except (photon_auth.PhotonError, _Unsendable) as e:
+            logger.debug("[photon] reaction to %s failed: %s", message_id, e)
+            return False
+        bounded_put(self._reaction_ids, message_id, reaction_id, _SENT_IDS_MAX)
+        return True
+
+    async def _remove_reaction(self, chat_id: str, message_id: str) -> bool:
+        """Withdraw our tapback from a message; False when this gateway put none on it."""
+        reaction_id = self._reaction_ids.pop(message_id, None)
+        if self._api is None or not reaction_id:
+            return False
+        try:
+            await self._api._call("delete_message", messageId=reaction_id)
+        except photon_auth.PhotonError as e:
+            logger.debug("[photon] removing the reaction to %s failed: %s", message_id, e)
+            return False
+        return True
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         """Photon's space id is opaque; its kind is known once the chat has been used."""

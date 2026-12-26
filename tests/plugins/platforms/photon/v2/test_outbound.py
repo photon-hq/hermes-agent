@@ -1,4 +1,4 @@
-"""Outbound Photon 2.0 sends: text, files, voice notes, quotes, typing and the standalone (cron) sender.
+"""Outbound Photon 2.0 sends: text, files, voice notes, quotes, typing, reactions and the standalone (cron) sender.
 
 Requests go through the real ``AsyncPhoton`` client into the in-process fake API, so each body is
 validated by the SDK against the contract before it is asserted on here.
@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from gateway.config import PlatformConfig
+from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from plugins.platforms.photon.v2 import adapter as photon_adapter
 from plugins.platforms.photon.v2.adapter import PhotonV2Adapter
 from tests.plugins.platforms.photon.v2.conftest import FakePhotonApi
@@ -307,6 +308,51 @@ async def test_typing_is_rate_limited_per_chat_and_cleared_on_stop(photon_async_
     await adapter.stop_typing(FakePhotonApi.SPACE_ID)
 
     assert _contents(photon_async_api) == [{"type": "typing", "active": True}, {"type": "typing", "active": False}]
+
+
+def _incoming(adapter: PhotonV2Adapter) -> MessageEvent:
+    source = adapter.build_source(chat_id=FakePhotonApi.SPACE_ID, chat_type="dm", user_id=FakePhotonApi.PHONE)
+    return MessageEvent(text="hi", source=source, message_id=FakePhotonApi.MESSAGE_ID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome, last", [(ProcessingOutcome.SUCCESS, "like"), (ProcessingOutcome.FAILURE, "dislike"),
+                                           (ProcessingOutcome.CANCELLED, None)])
+async def test_status_reactions_go_from_eyes_to_the_outcome(photon_async_api, monkeypatch, outcome, last):
+    monkeypatch.setenv("PHOTON_REACTIONS", "true")
+    eyes = {"type": "reaction", "kind": "emoji", "reaction": "👀"}
+    photon_async_api.on("POST", MESSAGES, _sent(eyes))
+    photon_async_api.on("DELETE", f"{MESSAGES}/{SENT_ID}", _sent(eyes))
+    adapter = _adapter()
+
+    await adapter.on_processing_start(_incoming(adapter))
+    await adapter.on_processing_complete(_incoming(adapter), outcome)
+
+    assert _contents(photon_async_api) == [eyes, *([{"type": "reaction", "kind": "native", "reaction": last}] if last else [])]
+    assert {body["parentMessageId"] for body in _bodies(photon_async_api)} == {FakePhotonApi.MESSAGE_ID}
+    assert len(photon_async_api.calls("DELETE", f"{MESSAGES}/{SENT_ID}")) == 1
+
+
+@pytest.mark.asyncio
+async def test_status_reactions_are_off_by_default(photon_async_api):
+    adapter = _adapter()
+
+    await adapter.on_processing_start(_incoming(adapter))
+    await adapter.on_processing_complete(_incoming(adapter), ProcessingOutcome.SUCCESS)
+
+    assert photon_async_api.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_refused_reaction_is_not_an_error(photon_async_api, monkeypatch):
+    monkeypatch.setenv("PHOTON_REACTIONS", "true")
+    photon_async_api.on("POST", MESSAGES, FakePhotonApi.problem(422, "INVALID_CONTENT"))
+    adapter = _adapter()
+
+    await adapter.on_processing_start(_incoming(adapter))
+    await adapter.on_processing_complete(_incoming(adapter), ProcessingOutcome.SUCCESS)
+
+    assert len(_bodies(photon_async_api)) == 2
 
 
 @pytest.mark.asyncio

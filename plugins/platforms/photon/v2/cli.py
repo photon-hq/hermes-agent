@@ -77,7 +77,7 @@ def upgrade(args: argparse.Namespace) -> int:
             print("This install already runs on Photon 2.0.")
             return 0
         return setup(args)
-    print("Photon 2.0 in Hermes has no tapback reactions, polls or message effects yet, and chats start fresh on it.\n")
+    print("Photon 2.0 in Hermes has no polls or message effects yet, and chats start fresh on it.\n")
     result = setup(args, switching=True)
     if result == 0:
         print("\nYour Spectrum credentials are untouched. To go back, remove PHOTON_API_KEY from "
@@ -323,6 +323,9 @@ def setup(args: argparse.Namespace, *, switching: bool = False) -> int:
         project_id, api_key, new_key_id = _connect_project(args, account)
     except step_errors as e:
         print(f"project setup failed: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:  # most likely while waiting for the sign-in to be approved
+        print("\nsetup cancelled", file=sys.stderr)
         return 1
     stored_phone, _ = photon_auth.load_user_numbers()
     phone = args.phone or _prompt(color(
