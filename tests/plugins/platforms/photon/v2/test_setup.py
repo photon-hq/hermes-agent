@@ -214,6 +214,17 @@ def test_a_rerun_after_a_failed_line_asks_again(photon_api, monkeypatch) -> None
     assert "unfinished" not in photon_auth.load_project_record()
 
 
+def test_ctrl_c_during_the_sign_in_ends_setup_quietly(photon_api, monkeypatch, capsys) -> None:
+    def _interrupted(_args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "_device_login", _interrupted)
+
+    assert cli.setup(_args()) == 1
+
+    assert "cancelled" in capsys.readouterr().err
+    assert photon_auth.load_runtime_credentials() == (None, None)
+
+
 @pytest.mark.parametrize("project_name, created", [(None, 1), ("Hermes Agent", 0)])
 def test_with_nobody_to_ask_only_the_flag_reuses_a_project(
         photon_api, non_interactive, monkeypatch, capsys, project_name, created) -> None:

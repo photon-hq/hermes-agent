@@ -324,6 +324,9 @@ def setup(args: argparse.Namespace, *, switching: bool = False) -> int:
     except step_errors as e:
         print(f"project setup failed: {e}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:  # most likely while waiting for the sign-in to be approved
+        print("\nsetup cancelled", file=sys.stderr)
+        return 1
     stored_phone, _ = photon_auth.load_user_numbers()
     phone = args.phone or _prompt(color(
         "[2/3] Your iMessage phone number (E.164, e.g. +15551234567)"
