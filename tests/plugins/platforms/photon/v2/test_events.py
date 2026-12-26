@@ -243,6 +243,44 @@ async def test_a_reply_to_the_users_own_message_is_not_marked_ours(photon_async_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("content, text", [
+    ({"kind": "native", "reaction": "love"}, "reaction:added:❤️"),
+    ({"kind": "emoji", "reaction": "🎄"}, "reaction:added:🎄"),
+    ({"kind": "image", "attachmentId": ATTACHMENT_ID}, "reaction:added:(image)"),
+], ids=["native", "emoji", "image"])
+@pytest.mark.parametrize("kind", ["direct", "group"])
+async def test_a_tapback_on_our_message_reaches_the_agent(photon_async_api, monkeypatch, kind, content, text):
+    """It names the message it is on, and in a group it needs no wake word."""
+    _read_ack(photon_async_api)
+    sent_id = "pho_msg_00000000000000000000000009"
+    photon_async_api.on("POST", f"{P}/messages", (202, FakePhotonApi.message(message_id=sent_id, status="dispatched")))
+    adapter = _adapter({"require_mention": True})
+    adapter._api.remember(photon_adapter._Route(FakePhotonApi.SPACE_ID, FakePhotonApi.AGENT_ID))
+    captured = _capture(adapter, monkeypatch)
+    await adapter.send(FakePhotonApi.SPACE_ID, "Here's your Christmas tree PDF!")
+
+    await adapter._dispatch_event(FakePhotonApi.event(FakePhotonApi.message(
+        {"type": "reaction", **content}, kind=kind, parent=sent_id)))
+
+    [event] = captured
+    assert (event.text, event.message_type) == (text, MessageType.TEXT)
+    assert (event.reply_to_message_id, event.reply_to_text, event.reply_to_is_own_message) == (
+        sent_id, "Here's your Christmas tree PDF!", True)
+
+
+@pytest.mark.asyncio
+async def test_a_tapback_on_someone_elses_message_is_ignored(photon_async_api, monkeypatch):
+    _read_ack(photon_async_api)
+    adapter = _adapter()
+    captured = _capture(adapter, monkeypatch)
+
+    await adapter._dispatch_event(FakePhotonApi.event(FakePhotonApi.message(
+        {"type": "reaction", "kind": "native", "reaction": "like"}, parent="pho_msg_00000000000000000000000007")))
+
+    assert captured == []
+
+
+@pytest.mark.asyncio
 async def test_a_message_photon_could_not_deliver_is_only_logged(photon_async_api, monkeypatch, caplog):
     adapter = _adapter()
     captured = _capture(adapter, monkeypatch)

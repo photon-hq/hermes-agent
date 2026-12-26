@@ -19,7 +19,8 @@ from plugins.platforms.photon.v2.adapter import PhotonV2Adapter
 
 _PHOTON_ENV = (
     "PHOTON_PROJECT_ID", "PHOTON_API_KEY", "PHOTON_PROJECT_SECRET", "PHOTON_REQUIRE_MENTION",
-    "PHOTON_MARKDOWN", "PHOTON_READ_RECEIPTS", "PHOTON_HOME_CHANNEL", "PHOTON_HOME_CHANNEL_NAME", "PHOTON_API_HOST",
+    "PHOTON_MARKDOWN", "PHOTON_READ_RECEIPTS", "PHOTON_REACTIONS", "PHOTON_HOME_CHANNEL", "PHOTON_HOME_CHANNEL_NAME",
+    "PHOTON_API_HOST",
 )
 
 
@@ -66,6 +67,7 @@ def default_profile_env(monkeypatch):
     monkeypatch.setenv("PHOTON_REQUIRE_MENTION", "true")
     monkeypatch.setenv("PHOTON_MARKDOWN", "false")
     monkeypatch.setenv("PHOTON_READ_RECEIPTS", "false")
+    monkeypatch.setenv("PHOTON_REACTIONS", "true")
     monkeypatch.setenv("PHOTON_HOME_CHANNEL", "+15551234567")
     monkeypatch.setenv("PHOTON_API_HOST", "https://default-profile.invalid")
 
@@ -82,6 +84,7 @@ def test_scoped_miss_does_not_borrow_the_default_profile(tmp_hermes_home, multip
     assert adapter.require_mention is False
     assert photon_adapter._markdown_enabled() is True
     assert photon_adapter._read_receipts_enabled() is True
+    assert adapter._reactions_enabled() is False
     assert photon_auth._api_host() == photon_auth.DEFAULT_API_HOST
 
 

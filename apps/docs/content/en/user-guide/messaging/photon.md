@@ -67,6 +67,11 @@ Photon's event stream and picks up where it left off after a restart.
 [mentions in group chats](#require-mentions-in-group-chats) work the same on
 both versions.
 
+When you react to one of the agent's messages, the agent sees the reaction and
+may answer it. With `PHOTON_REACTIONS=true` in `~/.hermes/.env`, it also reacts
+to your messages to show progress: 👀 while it works, then 👍 when it's done or
+👎 if it failed.
+
 ### Move from Spectrum to 2.0
 
 ```bash
@@ -80,8 +85,7 @@ you switch:
 - Your agent may get a **new iMessage number**. Text it once so it can reply.
 - Chats start fresh: 2.0 has its own chat ids, so earlier conversations
   aren't continued.
-- Tapback reactions, polls and message effects aren't available on 2.0 in
-  Hermes yet.
+- Polls and message effects aren't available on 2.0 in Hermes yet.
 - If `PHOTON_HOME_CHANNEL` is a Spectrum group id, set it again. A phone
   number keeps working.
 

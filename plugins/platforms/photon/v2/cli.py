@@ -77,7 +77,7 @@ def upgrade(args: argparse.Namespace) -> int:
             print("This install already runs on Photon 2.0.")
             return 0
         return setup(args)
-    print("Photon 2.0 in Hermes has no tapback reactions, polls or message effects yet, and chats start fresh on it.\n")
+    print("Photon 2.0 in Hermes has no polls or message effects yet, and chats start fresh on it.\n")
     result = setup(args, switching=True)
     if result == 0:
         print("\nYour Spectrum credentials are untouched. To go back, remove PHOTON_API_KEY from "
